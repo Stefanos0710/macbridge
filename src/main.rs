@@ -7,6 +7,8 @@ mod rfb;
 mod scale;
 #[allow(dead_code)]
 mod session;
+#[allow(dead_code)]
+mod ssh;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -33,6 +35,14 @@ enum Cmd {
         #[arg(long, default_value = "MACBRIDGE_PASSWORD")]
         password_env: String,
     },
+    /// Run a shell command on the Mac over SSH (login shell).
+    Exec {
+        command: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
     /// Connect with the saved login, print status and write a screenshot.
     Probe {
         #[arg(long, default_value = "probe.png")]
@@ -52,6 +62,11 @@ async fn main() -> Result<()> {
             };
             creds::save(&creds::Saved { host, port, user }, &pass)?;
             println!("saved; run `macbridge probe` to test");
+        }
+        Some(Cmd::Exec { command, cwd, timeout }) => {
+            let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;
+            let r = ssh::Ssh::new(&cfg).exec(&command, cwd.as_deref(), Duration::from_secs(timeout)).await?;
+            print!("{}", r.render());
         }
         Some(Cmd::Probe { out, max_width }) => {
             let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;

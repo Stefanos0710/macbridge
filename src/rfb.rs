@@ -118,6 +118,18 @@ async fn ard_auth<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, a: &Auth) -> Res
     Ok(())
 }
 
+/// SetPixelFormat: 32 bpp, little-endian true colour, R<<16 G<<8 B -> pixel bytes arrive as B,G,R,X.
+fn set_pixel_format() -> Vec<u8> {
+    let mut m = vec![0u8, 0, 0, 0]; // type + 3 padding
+    m.extend([32, 24, 0, 1]); // bits-per-pixel, depth, big-endian, true-colour
+    for _ in 0..3 {
+        m.extend(255u16.to_be_bytes()); // red-max, green-max, blue-max
+    }
+    m.extend([16, 8, 0]); // red-shift, green-shift, blue-shift
+    m.extend([0, 0, 0]); // padding
+    m
+}
+
 pub struct Reader<R> {
     r: R,
     zlib: flate2::Decompress,
@@ -185,14 +197,7 @@ where
     s.read_exact(&mut pf).await?;
     let name = read_string(&mut s).await?;
 
-    // SetPixelFormat: 32 bpp, little-endian, R<<16 G<<8 B -> bytes arrive as B,G,R,X.
-    let mut m = vec![0u8, 0, 0, 0, 32, 24, 0, 1];
-    for (max, shift) in [(255u16, 16u8), (255, 8), (255, 0)] {
-        m.extend(max.to_be_bytes());
-        m.push(shift);
-    }
-    m.extend([0, 0, 0]);
-    s.write_all(&m).await?;
+    s.write_all(&set_pixel_format()).await?;
     // SetEncodings: ZRLE, CopyRect, Raw, DesktopSize
     let encs: [i32; 4] = [16, 1, 0, -223];
     let mut m = vec![2u8, 0];
@@ -578,6 +583,15 @@ mod tests {
         let (_r, _w, info) = connect(c, &auth()).await.unwrap();
         assert_eq!((info.w, info.h), (2, 2));
         t.await.unwrap();
+    }
+
+    #[test]
+    fn pixel_format_layout_matches_rfb_spec() {
+        let m = set_pixel_format();
+        assert_eq!(m.len(), 20);
+        assert_eq!(&m[4..8], &[32, 24, 0, 1]);
+        assert_eq!(&m[8..14], &[0, 255, 0, 255, 0, 255]); // max values first...
+        assert_eq!(&m[14..17], &[16, 8, 0]); // ...then shifts
     }
 
     #[test]

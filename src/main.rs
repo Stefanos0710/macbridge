@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod creds;
+#[allow(dead_code)]
 mod keys;
 #[allow(dead_code)]
 mod rfb;
@@ -6,6 +8,64 @@ mod scale;
 #[allow(dead_code)]
 mod session;
 
-fn main() {
-    println!("macbridge");
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "macbridge", about = "VNC viewer + MCP server for a remote Mac")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Save host, user and password once (password goes to the Windows Credential Manager).
+    Setup {
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 5900)]
+        port: u16,
+        #[arg(long)]
+        user: String,
+        /// Read the password from this environment variable instead of prompting.
+        #[arg(long, default_value = "MACBRIDGE_PASSWORD")]
+        password_env: String,
+    },
+    /// Connect with the saved login, print status and write a screenshot.
+    Probe {
+        #[arg(long, default_value = "probe.png")]
+        out: String,
+        #[arg(long, default_value_t = 1280)]
+        max_width: u32,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Some(Cmd::Setup { host, port, user, password_env }) => {
+            let pass = match std::env::var(&password_env) {
+                Ok(p) if !p.is_empty() => p,
+                _ => rpassword::prompt_password(format!("Password for {user}@{host}: "))?,
+            };
+            creds::save(&creds::Saved { host, port, user }, &pass)?;
+            println!("saved; run `macbridge probe` to test");
+        }
+        Some(Cmd::Probe { out, max_width }) => {
+            let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;
+            let h = session::Handle::spawn(cfg);
+            if let Err(e) = h.wait_connected(Duration::from_secs(25)).await {
+                bail!("{e:#}");
+            }
+            println!("status: {:?}", h.status());
+            tokio::time::sleep(Duration::from_secs(2)).await; // let the first frame arrive
+            let (png, (w, hgt)) = h.screenshot_png(max_width).await?;
+            std::fs::write(&out, png)?;
+            println!("wrote {out} ({w}x{hgt})");
+        }
+        None => println!("macbridge: GUI not built yet, try `macbridge --help`"),
+    }
+    Ok(())
 }

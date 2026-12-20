@@ -80,11 +80,15 @@ impl Frame {
         }
         let cw = w.min(self.w - sx).min(self.w - x);
         let ch = h.min(self.h - sy).min(self.h - y);
-        let mut tmp = Vec::with_capacity(cw * ch * 4);
-        for row in 0..ch {
-            tmp.extend_from_slice(&self.px[((sy + row) * self.w + sx) * 4..][..cw * 4]);
+        // Move rows in an overlap-safe order and use memmove within each row.
+        // Scrolling can copy most of the framebuffer, so avoid a second full-size allocation.
+        for i in 0..ch {
+            let row = if y > sy { ch - 1 - i } else { i };
+            let src = ((sy + row) * self.w + sx) * 4;
+            let dst = ((y + row) * self.w + x) * 4;
+            self.px.copy_within(src..src + cw * 4, dst);
         }
-        self.blit(x, y, cw, ch, &tmp);
+        self.mark(x, y, x + cw, y + ch);
     }
 
     fn region(&self, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
@@ -615,6 +619,37 @@ mod tests {
         f.blit(0, 0, 4, 1, &[1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255]);
         f.copy(0, 0, 1, 0, 3, 1); // shift right by one, overlapping
         assert_eq!(f.region(0, 0, 4, 1)[..], [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255]);
+    }
+
+    #[test]
+    fn copy_handles_vertical_overlap_in_both_directions() {
+        let mut frame = Frame::new(4, 4);
+        let pixels: Vec<u8> = (0..16).flat_map(|i| [i, i, i, 255]).collect();
+        frame.blit(0, 0, 4, 4, &pixels);
+        frame.take_patch();
+        frame.copy(0, 0, 1, 1, 4, 4); // clipped to 3x3 with overlapping rows
+        let patch = frame.take_patch().unwrap();
+        assert_eq!((patch.x, patch.y, patch.w, patch.h), (1, 1, 3, 3));
+        assert_eq!(patch.rgba, [pixels[0..12].to_vec(), pixels[16..28].to_vec(), pixels[32..44].to_vec()].concat());
+        frame.copy(1, 1, 0, 0, 3, 3);
+        assert_eq!(frame.region(0, 0, 3, 3), patch.rgba);
+    }
+
+    #[test]
+    #[ignore = "manual framebuffer scrolling benchmark"]
+    fn copyrect_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let mut frame = Frame::new(2560, 1600);
+        frame.px.fill(127);
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            let start = Instant::now();
+            frame.copy(0, 0, 0, 120, 2560, 1480);
+            black_box(&frame.px);
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        println!("copyrect median {:?}", times[times.len() / 2]);
     }
 
     #[test]

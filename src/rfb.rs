@@ -14,6 +14,18 @@ pub struct Auth {
     pub pass: String,
 }
 
+/// Wrong user/password (do not retry in a loop, it could lock the account).
+#[derive(Debug)]
+pub struct AuthFailed(pub String);
+
+impl std::fmt::Display for AuthFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "authentication failed {}", self.0)
+    }
+}
+
+impl std::error::Error for AuthFailed {}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Resize { w: u16, h: u16 },
@@ -163,7 +175,7 @@ where
     if pick != 1 || v8 {
         if s.read_u32().await? != 0 {
             let why = if v8 { read_string(&mut s).await? } else { String::new() };
-            bail!("authentication failed {why}");
+            return Err(AuthFailed(why).into());
         }
     }
 

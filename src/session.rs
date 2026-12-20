@@ -1,0 +1,518 @@
+//! The Mac screen session: one actor owns the RFB connection and the framebuffer.
+//! The GUI and the MCP server share a cloneable `Handle`.
+
+use crate::keys;
+use crate::rfb::{self, Auth, AuthFailed, Event};
+use anyhow::{Context, Result, bail};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep, timeout};
+
+#[derive(Clone)]
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub auth: Auth,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Connecting,
+    Connected { w: u32, h: u32, name: String },
+    /// Will retry automatically.
+    Disconnected(String),
+    /// Wrong credentials: waits for new ones, never retries on its own.
+    AuthFailed(String),
+}
+
+/// Changed region since the last `take_patch`.
+pub struct Patch {
+    pub fb_size: (usize, usize),
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+pub struct Frame {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+    dirty: Option<[usize; 4]>,
+    full: bool,
+}
+
+impl Frame {
+    fn new(w: usize, h: usize) -> Self {
+        Frame { w, h, px: vec![0; w * h * 4], dirty: None, full: true }
+    }
+
+    fn resize(&mut self, w: usize, h: usize) {
+        *self = Frame::new(w, h);
+    }
+
+    fn mark(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
+        self.dirty = Some(match self.dirty {
+            None => [x0, y0, x1, y1],
+            Some([a, b, c, d]) => [a.min(x0), b.min(y0), c.max(x1), d.max(y1)],
+        });
+    }
+
+    fn blit(&mut self, x: usize, y: usize, w: usize, h: usize, src: &[u8]) {
+        if x >= self.w || y >= self.h || src.len() < w * h * 4 {
+            return;
+        }
+        let (cw, ch) = (w.min(self.w - x), h.min(self.h - y));
+        for row in 0..ch {
+            let d = ((y + row) * self.w + x) * 4;
+            self.px[d..d + cw * 4].copy_from_slice(&src[row * w * 4..][..cw * 4]);
+        }
+        self.mark(x, y, x + cw, y + ch);
+    }
+
+    fn copy(&mut self, sx: usize, sy: usize, x: usize, y: usize, w: usize, h: usize) {
+        if sx >= self.w || sy >= self.h || x >= self.w || y >= self.h {
+            return;
+        }
+        let cw = w.min(self.w - sx).min(self.w - x);
+        let ch = h.min(self.h - sy).min(self.h - y);
+        let mut tmp = Vec::with_capacity(cw * ch * 4);
+        for row in 0..ch {
+            tmp.extend_from_slice(&self.px[((sy + row) * self.w + sx) * 4..][..cw * 4]);
+        }
+        self.blit(x, y, cw, ch, &tmp);
+    }
+
+    fn region(&self, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
+        let mut o = Vec::with_capacity(w * h * 4);
+        for row in y..y + h {
+            o.extend_from_slice(&self.px[(row * self.w + x) * 4..][..w * 4]);
+        }
+        o
+    }
+
+    fn take_patch(&mut self) -> Option<Patch> {
+        let fb_size = (self.w, self.h);
+        let r = if self.full {
+            Some([0, 0, self.w, self.h])
+        } else {
+            self.dirty
+        };
+        self.full = false;
+        self.dirty = None;
+        let [x0, y0, x1, y1] = r?;
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some(Patch { fb_size, x: x0, y: y0, w, h, rgba: self.region(x0, y0, w, h) })
+    }
+}
+
+enum Cmd {
+    Pointer { x: u16, y: u16, buttons: u8 },
+    Key { sym: u32, down: bool },
+    SetConfig(Config),
+}
+
+struct Shared {
+    fb: Mutex<Frame>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    status: watch::Sender<Status>,
+    repaint: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Size of the last screenshot handed out; agent coordinates are relative to it.
+    shot: Mutex<Option<(u32, u32)>>,
+}
+
+#[derive(Clone)]
+pub struct Handle(Arc<Shared>);
+
+enum Exit {
+    NewConfig(Config),
+    Closed,
+}
+
+impl Handle {
+    /// Must be called inside a tokio runtime.
+    pub fn spawn(cfg: Config) -> Handle {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (status, _) = watch::channel(Status::Connecting);
+        let sh = Arc::new(Shared {
+            fb: Mutex::new(Frame::new(0, 0)),
+            tx,
+            status,
+            repaint: OnceLock::new(),
+            shot: Mutex::new(None),
+        });
+        tokio::spawn(run(sh.clone(), rx, cfg));
+        Handle(sh)
+    }
+
+    pub fn set_repaint(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.repaint.set(Box::new(f));
+    }
+
+    pub fn status(&self) -> Status {
+        self.0.status.borrow().clone()
+    }
+
+    pub fn watch_status(&self) -> watch::Receiver<Status> {
+        self.0.status.subscribe()
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        let f = self.0.fb.lock().unwrap();
+        (f.w as u32, f.h as u32)
+    }
+
+    pub fn take_patch(&self) -> Option<Patch> {
+        self.0.fb.lock().unwrap().take_patch()
+    }
+
+    pub fn reconnect(&self, cfg: Config) {
+        let _ = self.0.tx.send(Cmd::SetConfig(cfg));
+    }
+
+    pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
+        let _ = self.0.tx.send(Cmd::Pointer { x, y, buttons });
+    }
+
+    pub fn key(&self, sym: u32, down: bool) {
+        let _ = self.0.tx.send(Cmd::Key { sym, down });
+    }
+
+    /// Wait until connected, or fail with the current status text.
+    pub async fn wait_connected(&self, max: Duration) -> Result<()> {
+        let mut rx = self.watch_status();
+        let ok = timeout(max, async {
+            loop {
+                match &*rx.borrow_and_update() {
+                    Status::Connected { .. } => return Ok(()),
+                    Status::AuthFailed(m) => return Err(anyhow::anyhow!("Mac login failed: {m}")),
+                    _ => {}
+                }
+                if rx.changed().await.is_err() {
+                    return Err(anyhow::anyhow!("session ended"));
+                }
+            }
+        })
+        .await;
+        match ok {
+            Ok(r) => r,
+            Err(_) => bail!("not connected to the Mac ({:?})", self.status()),
+        }
+    }
+
+    /// Agent coordinates (in the last screenshot's pixel space) -> framebuffer pixel.
+    pub fn from_shot(&self, x: i32, y: i32) -> (u16, u16) {
+        let (fw, fh) = self.size();
+        let shot = *self.0.shot.lock().unwrap();
+        let (sw, sh) = shot.unwrap_or((fw, fh));
+        scale_point((x, y), (sw, sh), (fw, fh))
+    }
+
+    pub async fn click(&self, x: i32, y: i32, button: u8, count: u32) -> Result<()> {
+        self.wait_connected(Duration::from_secs(5)).await?;
+        let (x, y) = self.from_shot(x, y);
+        let mask = match button {
+            2 => 0x02,
+            3 => 0x04,
+            _ => 0x01,
+        };
+        self.pointer(x, y, 0);
+        sleep(Duration::from_millis(30)).await;
+        for _ in 0..count.max(1) {
+            self.pointer(x, y, mask);
+            sleep(Duration::from_millis(40)).await;
+            self.pointer(x, y, 0);
+            sleep(Duration::from_millis(60)).await;
+        }
+        Ok(())
+    }
+
+    pub async fn drag(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
+        self.wait_connected(Duration::from_secs(5)).await?;
+        let (a, b) = (self.from_shot(x1, y1), self.from_shot(x2, y2));
+        self.pointer(a.0, a.1, 0);
+        sleep(Duration::from_millis(40)).await;
+        self.pointer(a.0, a.1, 1);
+        sleep(Duration::from_millis(80)).await;
+        for i in 1..=10u32 {
+            let lerp = |p: u16, q: u16| (p as i32 + (q as i32 - p as i32) * i as i32 / 10) as u16;
+            self.pointer(lerp(a.0, b.0), lerp(a.1, b.1), 1);
+            sleep(Duration::from_millis(20)).await;
+        }
+        self.pointer(b.0, b.1, 0);
+        Ok(())
+    }
+
+    /// `clicks` > 0 scrolls down, < 0 up (wheel buttons 5 / 4).
+    pub async fn scroll(&self, x: i32, y: i32, clicks: i32) -> Result<()> {
+        self.wait_connected(Duration::from_secs(5)).await?;
+        let (x, y) = self.from_shot(x, y);
+        self.pointer(x, y, 0);
+        let mask = if clicks > 0 { 0x10 } else { 0x08 };
+        for _ in 0..clicks.unsigned_abs().min(100) {
+            self.pointer(x, y, mask);
+            sleep(Duration::from_millis(15)).await;
+            self.pointer(x, y, 0);
+            sleep(Duration::from_millis(15)).await;
+        }
+        Ok(())
+    }
+
+    pub async fn type_text(&self, text: &str) -> Result<()> {
+        self.wait_connected(Duration::from_secs(5)).await?;
+        for c in text.chars() {
+            let sym = keys::char_keysym(c);
+            self.key(sym, true);
+            sleep(Duration::from_millis(6)).await;
+            self.key(sym, false);
+            sleep(Duration::from_millis(6)).await;
+        }
+        Ok(())
+    }
+
+    pub async fn press(&self, combo: &str) -> Result<()> {
+        let syms = keys::parse_combo(combo)?;
+        self.wait_connected(Duration::from_secs(5)).await?;
+        for &s in &syms {
+            self.key(s, true);
+            sleep(Duration::from_millis(15)).await;
+        }
+        sleep(Duration::from_millis(30)).await;
+        for &s in syms.iter().rev() {
+            self.key(s, false);
+            sleep(Duration::from_millis(15)).await;
+        }
+        Ok(())
+    }
+
+    /// PNG of the whole screen, at most `max_w` wide. Returns (png, (width, height)).
+    pub async fn screenshot_png(&self, max_w: u32) -> Result<(Vec<u8>, (u32, u32))> {
+        self.wait_connected(Duration::from_secs(5)).await?;
+        let (w, h, px) = {
+            let f = self.0.fb.lock().unwrap();
+            (f.w as u32, f.h as u32, f.px.clone())
+        };
+        if w == 0 || h == 0 {
+            bail!("no screen data yet");
+        }
+        let (nw, nh) = shot_size(w, h, max_w);
+        let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let img = image::RgbaImage::from_raw(w, h, px).context("bad frame")?;
+            let img = if (nw, nh) != (w, h) {
+                image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+            } else {
+                img
+            };
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png)?;
+            Ok(out.into_inner())
+        })
+        .await??;
+        *self.0.shot.lock().unwrap() = Some((nw, nh));
+        Ok((png, (nw, nh)))
+    }
+}
+
+pub fn shot_size(w: u32, h: u32, max_w: u32) -> (u32, u32) {
+    if max_w == 0 || w <= max_w {
+        (w, h)
+    } else {
+        (max_w, ((h as u64 * max_w as u64) / w as u64).max(1) as u32)
+    }
+}
+
+pub fn scale_point(p: (i32, i32), from: (u32, u32), to: (u32, u32)) -> (u16, u16) {
+    let f = |v: i32, a: u32, b: u32| -> u16 {
+        if a == 0 || b == 0 {
+            return 0;
+        }
+        let v = v.clamp(0, a as i32 - 1) as i64;
+        (((2 * v + 1) * b as i64 / (2 * a as i64)).min(b as i64 - 1)) as u16
+    };
+    (f(p.0, from.0, to.0), f(p.1, from.1, to.1))
+}
+
+async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Config) {
+    let mut backoff = 1u64;
+    loop {
+        let _ = sh.status.send(Status::Connecting);
+        match once(&sh, &mut rx, &cfg).await {
+            Ok(Exit::NewConfig(c)) => {
+                cfg = c;
+                backoff = 1;
+            }
+            Ok(Exit::Closed) => return,
+            Err(e) if e.downcast_ref::<AuthFailed>().is_some() => {
+                let _ = sh.status.send(Status::AuthFailed(e.to_string()));
+                // Wait for new credentials; ignore input meanwhile.
+                loop {
+                    match rx.recv().await {
+                        Some(Cmd::SetConfig(c)) => {
+                            cfg = c;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return,
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = sh.status.send(Status::Disconnected(format!("{e:#}")));
+                let mut new = None;
+                let wait = sleep(Duration::from_secs(backoff));
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        _ = &mut wait => break,
+                        c = rx.recv() => match c {
+                            Some(Cmd::SetConfig(c)) => { new = Some(c); break; }
+                            Some(_) => {}
+                            None => return,
+                        },
+                    }
+                }
+                match new {
+                    Some(c) => {
+                        cfg = c;
+                        backoff = 1;
+                    }
+                    None => backoff = (backoff * 2).min(10),
+                }
+            }
+        }
+        repaint(&sh);
+    }
+}
+
+fn repaint(sh: &Shared) {
+    if let Some(f) = sh.repaint.get() {
+        f();
+    }
+}
+
+async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config) -> Result<Exit> {
+    let stream = timeout(Duration::from_secs(10), TcpStream::connect((cfg.host.as_str(), cfg.port)))
+        .await
+        .context("connect timed out")?
+        .with_context(|| format!("cannot reach {}:{}", cfg.host, cfg.port))?;
+    stream.set_nodelay(true).ok();
+    let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, &cfg.auth))
+        .await
+        .context("login timed out")??;
+    let (mut fw, mut fh) = (info.w, info.h);
+    sh.fb.lock().unwrap().resize(fw as usize, fh as usize);
+    let _ = sh.status.send(Status::Connected { w: fw as u32, h: fh as u32, name: info.name });
+    repaint(sh);
+    writer.request(false, 0, 0, fw, fh).await?;
+
+    let (etx, mut erx) = mpsc::channel(64);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let ev = reader.next_event().await;
+            let stop = ev.is_err();
+            if etx.send(ev).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+    let res: Result<Exit> = async {
+        loop {
+            tokio::select! {
+                ev = erx.recv() => {
+                    let ev = ev.context("connection closed")??;
+                    let mut full = false;
+                    {
+                        let mut f = sh.fb.lock().unwrap();
+                        match ev {
+                            Event::Update { x, y, w, h, rgba } => f.blit(x as _, y as _, w as _, h as _, &rgba),
+                            Event::Copy { sx, sy, x, y, w, h } => f.copy(sx as _, sy as _, x as _, y as _, w as _, h as _),
+                            Event::Resize { w, h } => {
+                                f.resize(w as _, h as _);
+                                (fw, fh) = (w, h);
+                                full = true;
+                            }
+                        }
+                    }
+                    if full {
+                        let _ = sh.status.send(Status::Connected { w: fw as u32, h: fh as u32, name: String::new() });
+                    }
+                    repaint(sh);
+                    if erx.is_empty() {
+                        writer.request(!full, 0, 0, fw, fh).await?;
+                    }
+                }
+                c = rx.recv() => match c {
+                    None => return Ok(Exit::Closed),
+                    Some(Cmd::SetConfig(c)) => return Ok(Exit::NewConfig(c)),
+                    Some(Cmd::Pointer { x, y, buttons }) => writer.pointer(buttons, x, y).await?,
+                    Some(Cmd::Key { sym, down }) => writer.key(sym, down).await?,
+                },
+            }
+        }
+    }
+    .await;
+    reader_task.abort();
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blit_clips_to_framebuffer() {
+        let mut f = Frame::new(4, 2);
+        f.take_patch();
+        f.blit(3, 1, 3, 3, &[9u8; 3 * 3 * 4]); // only 1x1 fits
+        let p = f.take_patch().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (3, 1, 1, 1));
+        assert_eq!(p.rgba, vec![9; 4]);
+    }
+
+    #[test]
+    fn copy_handles_overlap() {
+        let mut f = Frame::new(4, 1);
+        f.blit(0, 0, 4, 1, &[1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255]);
+        f.copy(0, 0, 1, 0, 3, 1); // shift right by one, overlapping
+        assert_eq!(f.region(0, 0, 4, 1)[..], [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255]);
+    }
+
+    #[test]
+    fn dirty_rects_union_and_clear() {
+        let mut f = Frame::new(10, 10);
+        f.take_patch(); // initial full
+        f.blit(1, 1, 2, 2, &[0; 16]);
+        f.blit(5, 6, 1, 1, &[0; 4]);
+        let p = f.take_patch().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (1, 1, 5, 6));
+        assert!(f.take_patch().is_none());
+    }
+
+    #[test]
+    fn empty_frame_has_no_patch() {
+        assert!(Frame::new(0, 0).take_patch().is_none());
+    }
+
+    #[test]
+    fn screenshot_sizes() {
+        assert_eq!(shot_size(2880, 1800, 1280), (1280, 800));
+        assert_eq!(shot_size(800, 600, 1280), (800, 600));
+        assert_eq!(shot_size(5000, 1, 100).1, 1);
+    }
+
+    #[test]
+    fn agent_coordinates_scale_to_mac_pixels() {
+        // pixel centres map to pixel centres
+        assert_eq!(scale_point((640, 400), (1280, 800), (2880, 1800)), (1441, 901));
+        // out of range is clamped to the screen
+        let (x, y) = scale_point((9999, -5), (1280, 800), (2880, 1800));
+        assert!(x >= 2877 && x <= 2879 && y <= 2);
+        assert_eq!(scale_point((1, 1), (0, 0), (10, 10)), (0, 0));
+    }
+}

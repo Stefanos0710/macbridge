@@ -192,6 +192,11 @@ impl Handle {
     }
 
     pub fn reconnect(&self, cfg: Config) {
+        // A newly selected profile must not expose the previous Mac's frame or shot coordinates.
+        self.0.set_status(Status::Connecting);
+        self.0.frame_ready.send_replace(false);
+        self.0.fb.lock().unwrap().resize(0, 0);
+        *self.0.shot.lock().unwrap() = None;
         let _ = self.0.tx.send(Cmd::SetConfig(cfg));
     }
 
@@ -670,6 +675,24 @@ mod tests {
         let sh = Arc::new(Shared::new(tx, status));
         sh.set_status(Status::Connected { w: 1, h: 1, name: String::new() });
         assert!(matches!(Handle(sh).status(), Status::Connected { .. }));
+    }
+
+    #[test]
+    fn reconnect_invalidates_the_previous_macs_frame_and_screenshot_coordinates() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (status, _) = watch::channel(Status::Connected { w: 2, h: 2, name: String::new() });
+        let shared = Arc::new(Shared::new(tx, status));
+        shared.fb.lock().unwrap().resize(2, 2);
+        shared.frame_ready.send_replace(true);
+        *shared.shot.lock().unwrap() = Some((1, 1));
+        let h = Handle(shared.clone());
+        let cfg = Config { host: "next.local".into(), port: 5900, auth: Auth { user: "user".into(), pass: String::new() } };
+        h.reconnect(cfg);
+        assert_eq!(h.status(), Status::Connecting);
+        assert_eq!(h.size(), (0, 0));
+        assert!(!*shared.frame_ready.borrow());
+        assert!(shared.shot.lock().unwrap().is_none());
+        assert!(matches!(rx.try_recv().unwrap(), Cmd::SetConfig(cfg) if cfg.host == "next.local"));
     }
 
     #[test]

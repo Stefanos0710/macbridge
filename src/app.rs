@@ -544,7 +544,9 @@ impl App {
                 egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
             )
         });
-        self.forward_input(ui, &screen, rect, r, fb, &resp);
+        if matches!(screen.status(), Status::Connected { .. }) {
+            self.forward_input(ui, &screen, rect, r, fb, &resp);
+        }
     }
 
     fn forward_input(&mut self, ui: &egui::Ui, screen: &Handle, rect: egui::Rect, r: scale::Rect, fb: (u32, u32), resp: &egui::Response) {

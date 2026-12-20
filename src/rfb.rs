@@ -388,30 +388,47 @@ impl<'a> Cur<'a> {
     }
 }
 
+/// A run is contiguous within each tile row, but rows are separated by the framebuffer stride.
+fn fill_tile_run(tile: &mut [u8], stride: usize, width: usize, mut start: usize, mut len: usize, pixel: [u8; 4]) {
+    while len > 0 {
+        let (row, col) = (start / width, start % width);
+        let count = len.min(width - col);
+        let offset = row * stride + col * 4;
+        for dst in tile[offset..offset + count * 4].chunks_exact_mut(4) {
+            dst.copy_from_slice(&pixel);
+        }
+        start += count;
+        len -= count;
+    }
+}
+
 /// Decode one ZRLE rectangle (already inflated) into RGBA.
 pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
     let mut out = vec![0u8; w * h * 4];
     let mut c = Cur { d: data, p: 0 };
+    let stride = w * 4;
     for ty in (0..h).step_by(64) {
         let th = 64.min(h - ty);
         for tx in (0..w).step_by(64) {
             let tw = 64.min(w - tx);
             let n = tw * th;
-            let mut put = |i: usize, px: [u8; 4]| {
-                let (x, y) = (tx + i % tw, ty + i / tw);
-                out[(y * w + x) * 4..][..4].copy_from_slice(&px);
-            };
+            let tile = &mut out[(ty * w + tx) * 4..];
             let sub = c.u8()?;
             match sub {
                 0 => {
-                    for i in 0..n {
-                        put(i, c.cpixel()?);
+                    let pixels = c.take(n * 3)?;
+                    for (dst_row, src_row) in tile.chunks_mut(stride).take(th).zip(pixels.chunks_exact(tw * 3)) {
+                        for (dst, src) in dst_row[..tw * 4].chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                            dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                        }
                     }
                 }
                 1 => {
                     let p = c.cpixel()?;
-                    for i in 0..n {
-                        put(i, p);
+                    for row in tile.chunks_mut(stride).take(th) {
+                        for dst in row[..tw * 4].chunks_exact_mut(4) {
+                            dst.copy_from_slice(&p);
+                        }
                     }
                 }
                 2..=16 => {
@@ -421,12 +438,12 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
                         3 | 4 => 2,
                         _ => 4,
                     };
-                    for row in 0..th {
+                    for row in tile.chunks_mut(stride).take(th) {
                         let bytes = c.take((tw * bits).div_ceil(8))?;
-                        for col in 0..tw {
+                        for (col, dst) in row[..tw * 4].chunks_exact_mut(4).enumerate() {
                             let bp = col * bits;
                             let idx = (bytes[bp / 8] >> (8 - bits - bp % 8)) & ((1 << bits) - 1);
-                            put(row * tw + col, *pal.get(idx as usize).context("bad palette index")?);
+                            dst.copy_from_slice(pal.get(idx as usize).context("bad palette index")?);
                         }
                     }
                 }
@@ -435,7 +452,7 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
                     while i < n {
                         let (p, run) = (c.cpixel()?, c.run_len()?);
                         ensure!(i + run <= n, "RLE run past tile");
-                        (i..i + run).for_each(|j| put(j, p));
+                        fill_tile_run(tile, stride, tw, i, run, p);
                         i += run;
                     }
                 }
@@ -447,7 +464,7 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
                         let run = if b & 0x80 != 0 { c.run_len()? } else { 1 };
                         let p = *pal.get((b & 0x7f) as usize).context("bad palette index")?;
                         ensure!(i + run <= n, "RLE run past tile");
-                        (i..i + run).for_each(|j| put(j, p));
+                        fill_tile_run(tile, stride, tw, i, run, p);
                         i += run;
                     }
                 }
@@ -673,6 +690,58 @@ mod tests {
         assert!(zrle_decode(&[200], 4, 4).is_err()); // subencoding 200 w/o palette data
         assert!(zrle_decode(&[], 4, 4).is_err());
         assert!(zrle_decode(&[128, 0, 0, 0, 200], 2, 2).is_err()); // run past tile
+    }
+
+    #[test]
+    fn zrle_runs_cross_rows_without_overwriting_neighboring_tiles() {
+        // A 64x2 tile with a red run crossing the first row and a blue run filling the rest.
+        let mut data = vec![128, 0, 0, 255, 64, 255, 0, 0, 62];
+        // A neighboring 1x2 raw tile, green on the first row and yellow on the second.
+        data.extend([0, 0, 255, 0, 0, 255, 255]);
+        let out = zrle_decode(&data, 65, 2).unwrap();
+        let pixel = |x: usize, y: usize| &out[(y * 65 + x) * 4..][..4];
+        assert_eq!(pixel(63, 0), &[255, 0, 0, 255]);
+        assert_eq!(pixel(64, 0), &[0, 255, 0, 255]);
+        assert_eq!(pixel(0, 1), &[255, 0, 0, 255]);
+        assert_eq!(pixel(1, 1), &[0, 0, 255, 255]);
+        assert_eq!(pixel(63, 1), &[0, 0, 255, 255]);
+        assert_eq!(pixel(64, 1), &[255, 255, 0, 255]);
+    }
+
+    #[test]
+    #[ignore = "manual decoding benchmark"]
+    fn zrle_decode_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let (w, h) = (2560usize, 1600usize);
+        for mode in [0u8, 1, 2, 128] {
+            let mut data = Vec::new();
+            for _ in 0..(w / 64) * (h / 64) {
+                data.push(mode);
+                match mode {
+                    0 => data.extend((0..64 * 64 * 3).map(|i| (i % 251) as u8)),
+                    1 => data.extend([12, 34, 56]),
+                    2 => {
+                        data.extend([12, 34, 56, 78, 90, 123]);
+                        data.extend([0x55; 512]);
+                    }
+                    128 => {
+                        data.extend([12, 34, 56]);
+                        data.extend([255; 16]);
+                        data.push(15);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let mut times = Vec::new();
+            for _ in 0..15 {
+                let start = Instant::now();
+                let decoded = zrle_decode(black_box(&data), w, h).unwrap();
+                black_box(&decoded);
+                times.push(start.elapsed());
+            }
+            times.sort_unstable();
+            println!("mode {mode}, median {:?}", times[times.len() / 2]);
+        }
     }
 
     #[tokio::test]

@@ -16,6 +16,16 @@ Needs Rust and the MSVC C++ build tools.
 cargo build --release   # target\release\macbridge.exe
 ```
 
+## Install
+
+```powershell
+.\scripts\install.ps1   # release build -> ~\macbridge\macbridge.exe + desktop shortcut
+```
+
+Double-click the shortcut to open it any time. Run it again after pulling changes.
+
+The release exe has no console. CLI commands still print in a terminal, but PowerShell does not wait for them, so use `Start-Process -Wait` or pipe the output, e.g. `macbridge exec "uname -a" | Out-Host`.
+
 ## Use
 
 ```powershell

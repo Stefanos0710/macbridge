@@ -4,7 +4,7 @@
 use crate::agent::{Agent, AgentStatus};
 use crate::rfb::Auth;
 use crate::scale::{self, Mode};
-use crate::session::{self, Config, Handle, Status};
+use crate::session::{Config, Handle, Status};
 use crate::ssh::Ssh;
 use crate::{creds, keys, mcp};
 use eframe::egui::{self, Color32, Key, PointerButton, RichText, Sense, TextureHandle, TextureOptions};
@@ -510,13 +510,10 @@ impl eframe::App for App {
             egui::CentralPanel::default().show(ui, |ui| self.connect_form(ui));
             return;
         }
-        egui::Panel::top("bar").show_inside(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
         if self.side {
-            egui::Panel::right("side").default_size(320.0).show_inside(ui, |ui| self.side_panel(ui));
+            egui::Panel::right("side").default_size(320.0).show(ui, |ui| self.side_panel(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.screen_view(ui));
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: session::Status) {}

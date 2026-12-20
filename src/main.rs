@@ -100,6 +100,14 @@ async fn main() -> Result<()> {
             println!("wrote {out} ({w}x{hgt})");
         }
         None => {
+            #[cfg(windows)]
+            {
+                // GUI mode: drop the console window that Windows attaches to a console-subsystem exe.
+                unsafe extern "system" {
+                    fn FreeConsole() -> i32;
+                }
+                unsafe { FreeConsole() };
+            }
             let rt = tokio::runtime::Handle::current();
             let opts = eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()

@@ -1,16 +1,74 @@
 //! Minimal RFB (VNC) client: security None / VNC (DES) / Apple ARD (type 30),
-//! encodings Raw, CopyRect, ZRLE, DesktopSize. Pixels are delivered as RGBA.
+//! encodings Raw, CopyRect, Zlib, ZRLE, DesktopSize. Pixels are delivered as RGBA.
 //! Own implementation because macOS Screen Sharing needs ARD auth (user + password).
 
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
 
 #[derive(Clone)]
 pub struct Auth {
     pub user: String,
     pub pass: String,
+}
+
+/// Fast prioritizes lower-bandwidth, lower-complexity screen updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamMode {
+    #[default]
+    Fast,
+    FullColor,
+}
+
+impl StreamMode {
+    fn raw_bytes(self) -> usize {
+        match self { Self::Fast => 2, Self::FullColor => 4 }
+    }
+
+    fn compact_bytes(self) -> usize {
+        match self { Self::Fast => 2, Self::FullColor => 3 }
+    }
+
+    fn pixel(self, bytes: &[u8]) -> [u8; 4] {
+        match self {
+            Self::Fast => {
+                let color = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let r = ((color >> 11) & 31) as u8;
+                let g = ((color >> 5) & 63) as u8;
+                let b = (color & 31) as u8;
+                [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255]
+            }
+            Self::FullColor => [bytes[2], bytes[1], bytes[0], 255],
+        }
+    }
+
+    fn decode_raw(self, mut bytes: Vec<u8>) -> Vec<u8> {
+        match self {
+            Self::Fast => {
+                let mut rgba = Vec::with_capacity(bytes.len() * 2);
+                for pixel in bytes.chunks_exact(2) {
+                    rgba.extend(self.pixel(pixel));
+                }
+                rgba
+            }
+            Self::FullColor => {
+                for pixel in bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                    pixel[3] = 255;
+                }
+                bytes
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateStats {
+    pub bytes: usize,
+    pub encoding: Option<&'static str>,
+    pub receive_time: Duration,
 }
 
 /// Wrong user/password (do not retry in a loop, it could lock the account).
@@ -30,7 +88,7 @@ pub enum Event {
     Resize { w: u16, h: u16 },
     Update { x: u16, y: u16, w: u16, h: u16, rgba: Vec<u8> },
     Copy { sx: u16, sy: u16, x: u16, y: u16, w: u16, h: u16 },
-    UpdateComplete,
+    UpdateComplete(UpdateStats),
 }
 
 #[derive(Debug, Clone)]
@@ -118,22 +176,30 @@ async fn ard_auth<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, a: &Auth) -> Res
     Ok(())
 }
 
-/// SetPixelFormat: 32 bpp, little-endian true colour, R<<16 G<<8 B -> pixel bytes arrive as B,G,R,X.
-fn set_pixel_format() -> Vec<u8> {
+/// SetPixelFormat: little-endian RGB565 or B,G,R,X true color.
+fn set_pixel_format(mode: StreamMode) -> Vec<u8> {
     let mut m = vec![0u8, 0, 0, 0]; // type + 3 padding
-    m.extend([32, 24, 0, 1]); // bits-per-pixel, depth, big-endian, true-colour
-    for _ in 0..3 {
-        m.extend(255u16.to_be_bytes()); // red-max, green-max, blue-max
+    let (bpp, depth, max, shifts) = match mode {
+        StreamMode::Fast => (16, 16, [31u16, 63, 31], [11, 5, 0]),
+        StreamMode::FullColor => (32, 24, [255u16; 3], [16, 8, 0]),
+    };
+    m.extend([bpp, depth, 0, 1]);
+    for channel in max {
+        m.extend(channel.to_be_bytes());
     }
-    m.extend([16, 8, 0]); // red-shift, green-shift, blue-shift
+    m.extend(shifts);
     m.extend([0, 0, 0]); // padding
     m
 }
 
 pub struct Reader<R> {
     r: R,
+    mode: StreamMode,
     zlib: flate2::Decompress,
+    zrle: flate2::Decompress,
     remaining_rects: Option<u16>,
+    update_stats: UpdateStats,
+    update_started: Option<Instant>,
 }
 
 pub struct Writer<W> {
@@ -144,6 +210,7 @@ pub struct Writer<W> {
 pub async fn connect<S>(
     mut s: S,
     auth: &Auth,
+    mode: StreamMode,
 ) -> Result<(Reader<BufReader<ReadHalf<S>>>, Writer<WriteHalf<S>>, ServerInfo)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -197,9 +264,12 @@ where
     s.read_exact(&mut pf).await?;
     let name = read_string(&mut s).await?;
 
-    s.write_all(&set_pixel_format()).await?;
-    // SetEncodings: ZRLE, CopyRect, Raw, DesktopSize
-    let encs: [i32; 4] = [16, 1, 0, -223];
+    s.write_all(&set_pixel_format(mode)).await?;
+    // Fast prefers the simpler Zlib codec; full color keeps the original ZRLE preference.
+    let encs = match mode {
+        StreamMode::Fast => [6i32, 16, 1, 0, -223],
+        StreamMode::FullColor => [16i32, 6, 1, 0, -223],
+    };
     let mut m = vec![2u8, 0];
     m.extend((encs.len() as u16).to_be_bytes());
     for e in encs {
@@ -211,8 +281,12 @@ where
     Ok((
         Reader {
             r: BufReader::with_capacity(64 * 1024, r),
+            mode,
             zlib: flate2::Decompress::new(true),
+            zrle: flate2::Decompress::new(true),
             remaining_rects: None,
+            update_stats: UpdateStats::default(),
+            update_started: None,
         },
         Writer { w: w_half },
         ServerInfo { w, h, name },
@@ -249,7 +323,10 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             if let Some(remaining) = self.remaining_rects {
                 if remaining == 0 {
                     self.remaining_rects = None;
-                    return Ok(Event::UpdateComplete);
+                    if let Some(started) = self.update_started.take() {
+                        self.update_stats.receive_time = started.elapsed();
+                    }
+                    return Ok(Event::UpdateComplete(std::mem::take(&mut self.update_stats)));
                 }
                 self.remaining_rects = Some(remaining - 1);
                 if let Some(event) = self.read_rect().await? {
@@ -259,8 +336,10 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             }
             match self.r.read_u8().await? {
                 0 => {
+                    self.update_started = Some(Instant::now());
                     self.r.read_u8().await?;
                     self.remaining_rects = Some(self.r.read_u16().await?);
+                    self.update_stats.bytes += 4;
                 }
                 1 => {
                     self.r.read_u8().await?;
@@ -296,36 +375,57 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         let enc = self.r.read_i32().await?;
         let px = w as usize * h as usize;
         ensure!(px <= MAX_PIXELS, "rect too large");
+        self.update_stats.bytes += 12;
         let event = match enc {
             0 => {
-                let mut buf = vec![0u8; px * 4];
+                let mut buf = vec![0u8; px * self.mode.raw_bytes()];
                 self.r.read_exact(&mut buf).await?;
-                for p in buf.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                    p[3] = 255;
-                }
+                self.update_stats.bytes += buf.len();
+                self.update_stats.encoding = Some("Raw");
                 if px > 0 {
-                    Some(Event::Update { x, y, w, h, rgba: buf })
+                    Some(Event::Update { x, y, w, h, rgba: self.mode.decode_raw(buf) })
                 } else {
                     None
                 }
             }
             1 => {
                 let (sx, sy) = (self.r.read_u16().await?, self.r.read_u16().await?);
+                self.update_stats.bytes += 4;
+                if self.update_stats.encoding.is_none() {
+                    self.update_stats.encoding = Some("CopyRect");
+                }
                 if px > 0 {
                     Some(Event::Copy { sx, sy, x, y, w, h })
                 } else {
                     None
                 }
             }
-            16 => {
+            6 => {
                 let len = self.r.read_u32().await? as usize;
-                ensure!(len <= MAX_ZLIB, "ZRLE block too large");
+                ensure!(len <= MAX_ZLIB, "compressed screen block too large");
                 let mut z = vec![0u8; len];
                 self.r.read_exact(&mut z).await?;
+                self.update_stats.bytes += 4 + len;
+                self.update_stats.encoding = Some("Zlib");
+                let expected = px * self.mode.raw_bytes();
+                let raw = inflate(&mut self.zlib, &z, expected)?;
+                ensure!(raw.len() == expected, "wrong Zlib rectangle size");
                 if px > 0 {
-                    let raw = self.inflate(&z, px * 4 + 4096)?;
-                    let rgba = zrle_decode(&raw, w as usize, h as usize)?;
+                    Some(Event::Update { x, y, w, h, rgba: self.mode.decode_raw(raw) })
+                } else {
+                    None
+                }
+            }
+            16 => {
+                let len = self.r.read_u32().await? as usize;
+                ensure!(len <= MAX_ZLIB, "compressed screen block too large");
+                let mut z = vec![0u8; len];
+                self.r.read_exact(&mut z).await?;
+                self.update_stats.bytes += 4 + len;
+                self.update_stats.encoding = Some("ZRLE");
+                let raw = inflate(&mut self.zrle, &z, px * 4 + 4096)?;
+                if px > 0 {
+                    let rgba = zrle_decode(&raw, w as usize, h as usize, self.mode)?;
                     Some(Event::Update { x, y, w, h, rgba })
                 } else {
                     None
@@ -337,23 +437,30 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Ok(event)
     }
 
-    fn inflate(&mut self, data: &[u8], cap: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(cap);
-        let mut inp = data;
-        loop {
-            let (bi, bo) = (self.zlib.total_in(), self.zlib.total_out());
-            out.reserve(16 << 10);
-            self.zlib.decompress_vec(inp, &mut out, flate2::FlushDecompress::Sync)?;
-            inp = &inp[(self.zlib.total_in() - bi) as usize..];
-            if inp.is_empty() && out.len() < out.capacity() {
-                return Ok(out);
-            }
-            ensure!(out.len() <= cap * 2, "ZRLE output too large");
-            ensure!(
-                self.zlib.total_in() != bi || self.zlib.total_out() != bo,
-                "zlib stream stalled"
-            );
+
+}
+
+/// Zlib and ZRLE have independent compression streams, both persistent across rectangles.
+fn inflate(stream: &mut flate2::Decompress, data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(limit + 1);
+    let mut inp = data;
+    loop {
+        let (bi, bo) = (stream.total_in(), stream.total_out());
+        let status = stream.decompress_vec(inp, &mut out, flate2::FlushDecompress::Sync)?;
+        inp = &inp[(stream.total_in() - bi) as usize..];
+        ensure!(out.len() <= limit, "compressed rectangle output too large");
+        if status == flate2::Status::StreamEnd {
+            ensure!(inp.is_empty(), "trailing compressed rectangle data");
+            stream.reset(true);
+            return Ok(out);
         }
+        if inp.is_empty() && out.len() < out.capacity() {
+            return Ok(out);
+        }
+        ensure!(stream.total_in() != bi || stream.total_out() != bo, "zlib stream stalled");
     }
 }
 
@@ -371,10 +478,8 @@ impl<'a> Cur<'a> {
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    /// CPIXEL: 3 bytes B,G,R -> RGBA.
-    fn cpixel(&mut self) -> Result<[u8; 4]> {
-        let b = self.take(3)?;
-        Ok([b[2], b[1], b[0], 255])
+    fn cpixel(&mut self, mode: StreamMode) -> Result<[u8; 4]> {
+        Ok(mode.pixel(self.take(mode.compact_bytes())?))
     }
     fn run_len(&mut self) -> Result<usize> {
         let mut n = 1;
@@ -403,10 +508,11 @@ fn fill_tile_run(tile: &mut [u8], stride: usize, width: usize, mut start: usize,
 }
 
 /// Decode one ZRLE rectangle (already inflated) into RGBA.
-pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
+pub fn zrle_decode(data: &[u8], w: usize, h: usize, mode: StreamMode) -> Result<Vec<u8>> {
     let mut out = vec![0u8; w * h * 4];
     let mut c = Cur { d: data, p: 0 };
     let stride = w * 4;
+    let bpp = mode.compact_bytes();
     for ty in (0..h).step_by(64) {
         let th = 64.min(h - ty);
         for tx in (0..w).step_by(64) {
@@ -416,15 +522,15 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
             let sub = c.u8()?;
             match sub {
                 0 => {
-                    let pixels = c.take(n * 3)?;
-                    for (dst_row, src_row) in tile.chunks_mut(stride).take(th).zip(pixels.chunks_exact(tw * 3)) {
-                        for (dst, src) in dst_row[..tw * 4].chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
-                            dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                    let pixels = c.take(n * bpp)?;
+                    for (dst_row, src_row) in tile.chunks_mut(stride).take(th).zip(pixels.chunks_exact(tw * bpp)) {
+                        for (dst, src) in dst_row[..tw * 4].chunks_exact_mut(4).zip(src_row.chunks_exact(bpp)) {
+                            dst.copy_from_slice(&mode.pixel(src));
                         }
                     }
                 }
                 1 => {
-                    let p = c.cpixel()?;
+                    let p = c.cpixel(mode)?;
                     for row in tile.chunks_mut(stride).take(th) {
                         for dst in row[..tw * 4].chunks_exact_mut(4) {
                             dst.copy_from_slice(&p);
@@ -432,7 +538,7 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
                     }
                 }
                 2..=16 => {
-                    let pal = (0..sub).map(|_| c.cpixel()).collect::<Result<Vec<_>>>()?;
+                    let pal = (0..sub).map(|_| c.cpixel(mode)).collect::<Result<Vec<_>>>()?;
                     let bits = match sub {
                         2 => 1,
                         3 | 4 => 2,
@@ -450,14 +556,14 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
                 128 => {
                     let mut i = 0;
                     while i < n {
-                        let (p, run) = (c.cpixel()?, c.run_len()?);
+                        let (p, run) = (c.cpixel(mode)?, c.run_len()?);
                         ensure!(i + run <= n, "RLE run past tile");
                         fill_tile_run(tile, stride, tw, i, run, p);
                         i += run;
                     }
                 }
                 130..=255 => {
-                    let pal = (0..sub - 128).map(|_| c.cpixel()).collect::<Result<Vec<_>>>()?;
+                    let pal = (0..sub - 128).map(|_| c.cpixel(mode)).collect::<Result<Vec<_>>>()?;
                     let mut i = 0;
                     while i < n {
                         let b = c.u8()?;
@@ -527,7 +633,7 @@ mod tests {
             srv.write_all(&m).await.unwrap();
             srv
         });
-        let (mut r, _w, info) = connect(c, &auth()).await.unwrap();
+        let (mut r, _w, info) = connect(c, &auth(), StreamMode::FullColor).await.unwrap();
         assert_eq!((info.w, info.h, info.name.as_str()), (4, 2, "t"));
         assert_eq!(
             r.next_event().await.unwrap(),
@@ -535,7 +641,7 @@ mod tests {
         );
         assert_eq!(r.next_event().await.unwrap(), Event::Copy { sx: 1, sy: 0, x: 0, y: 1, w: 2, h: 1 });
         assert_eq!(r.next_event().await.unwrap(), Event::Resize { w: 8, h: 4 });
-        assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
+        assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
         let _ = t.await;
     }
 
@@ -549,7 +655,7 @@ mod tests {
             srv.write_all(&m).await.unwrap();
             srv
         });
-        let (mut r, _w, _) = connect(c, &auth()).await.unwrap();
+        let (mut r, _w, _) = connect(c, &auth(), StreamMode::FullColor).await.unwrap();
         assert!(r.next_event().await.is_err());
     }
 
@@ -571,13 +677,13 @@ mod tests {
             srv.write_all(&[0, 0, 0, 0]).await.unwrap();
             srv
         });
-        let (mut r, _w, _) = connect(c, &auth()).await.unwrap();
+        let (mut r, _w, _) = connect(c, &auth(), StreamMode::FullColor).await.unwrap();
         let first = tokio::time::timeout(std::time::Duration::from_secs(1), r.next_event()).await.unwrap().unwrap();
         assert_eq!(first, Event::Update { x: 0, y: 0, w: 1, h: 1, rgba: vec![30, 20, 10, 255] });
         next_tx.send(()).unwrap();
         assert_eq!(r.next_event().await.unwrap(), Event::Update { x: 1, y: 0, w: 1, h: 1, rgba: vec![60, 50, 40, 255] });
-        assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
-        assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
+        assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
+        assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
         server.await.unwrap();
     }
 
@@ -598,7 +704,7 @@ mod tests {
             srv.write_all(b"bad pass").await.unwrap();
             srv
         });
-        let e = connect(c, &Auth { user: String::new(), pass: "x".into() }).await.err().unwrap();
+        let e = connect(c, &Auth { user: String::new(), pass: "x".into() }, StreamMode::FullColor).await.err().unwrap();
         assert!(e.to_string().contains("bad pass"), "{e}");
     }
 
@@ -643,18 +749,91 @@ mod tests {
             srv.write_u32(0).await.unwrap();
             srv
         });
-        let (_r, _w, info) = connect(c, &auth()).await.unwrap();
+        let (_r, _w, info) = connect(c, &auth(), StreamMode::FullColor).await.unwrap();
         assert_eq!((info.w, info.h), (2, 2));
         t.await.unwrap();
     }
 
     #[test]
     fn pixel_format_layout_matches_rfb_spec() {
-        let m = set_pixel_format();
+        let m = set_pixel_format(StreamMode::FullColor);
         assert_eq!(m.len(), 20);
         assert_eq!(&m[4..8], &[32, 24, 0, 1]);
         assert_eq!(&m[8..14], &[0, 255, 0, 255, 0, 255]); // max values first...
         assert_eq!(&m[14..17], &[16, 8, 0]); // ...then shifts
+        let fast = set_pixel_format(StreamMode::Fast);
+        assert_eq!(&fast[4..8], &[16, 16, 0, 1]);
+        assert_eq!(&fast[8..14], &[0, 31, 0, 63, 0, 31]);
+        assert_eq!(&fast[14..17], &[11, 5, 0]);
+    }
+
+    #[tokio::test]
+    async fn fast_mode_negotiates_rgb565_and_decodes_independent_compression_streams() {
+        let (c, mut srv) = duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            none_server(&mut srv, 4, 2).await;
+            let mut format = [0; 20];
+            srv.read_exact(&mut format).await.unwrap();
+            assert_eq!(format.as_slice(), set_pixel_format(StreamMode::Fast));
+            assert_eq!(srv.read_u8().await.unwrap(), 2);
+            srv.read_u8().await.unwrap();
+            let count = srv.read_u16().await.unwrap();
+            let mut encodings = Vec::new();
+            for _ in 0..count {
+                encodings.push(srv.read_i32().await.unwrap());
+            }
+            assert_eq!(encodings, [6, 16, 1, 0, -223]);
+
+            let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            zlib.write_all(&[0xe0, 0x07, 0x1f, 0x00]).unwrap(); // green, blue
+            zlib.flush().unwrap();
+            let sent = zlib.get_ref().len();
+            let mut msg = vec![0, 0, 0, 3];
+            msg.extend(rect_hdr(0, 0, 1, 1, 0));
+            msg.extend([0x00, 0xf8]); // red raw
+            msg.extend(rect_hdr(1, 0, 2, 1, 6));
+            msg.extend((sent as u32).to_be_bytes());
+            msg.extend(zlib.get_ref());
+            let mut zrle = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            zrle.write_all(&[1, 0xe0, 0xff]).unwrap(); // solid yellow tile
+            zrle.flush().unwrap();
+            msg.extend(rect_hdr(3, 0, 1, 1, 16));
+            msg.extend((zrle.get_ref().len() as u32).to_be_bytes());
+            msg.extend(zrle.get_ref());
+            srv.write_all(&msg).await.unwrap();
+
+            zlib.write_all(&[0xff, 0xff]).unwrap(); // white in the same Zlib stream
+            zlib.flush().unwrap();
+            let next = &zlib.get_ref()[sent..];
+            let mut msg = vec![0, 0, 0, 1];
+            msg.extend(rect_hdr(0, 1, 1, 1, 6));
+            msg.extend((next.len() as u32).to_be_bytes());
+            msg.extend(next);
+            srv.write_all(&msg).await.unwrap();
+            srv
+        });
+        let (mut r, _w, _) = connect(c, &auth(), StreamMode::Fast).await.unwrap();
+        for expected in [vec![255, 0, 0, 255], vec![0, 255, 0, 255, 0, 0, 255, 255], vec![255, 255, 0, 255]] {
+            match r.next_event().await.unwrap() {
+                Event::Update { rgba, .. } => assert_eq!(rgba, expected),
+                other => panic!("expected a rectangle, got {other:?}"),
+            }
+        }
+        assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(UpdateStats { encoding: Some("ZRLE"), .. })));
+        assert_eq!(r.next_event().await.unwrap(), Event::Update { x: 0, y: 1, w: 1, h: 1, rgba: vec![255; 4] });
+        assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(UpdateStats { encoding: Some("Zlib"), .. })));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn rgb565_zrle_palette_and_runs_decode_correctly() {
+        // Packed palette: red, green, red, green.
+        let palette = [2, 0, 0xf8, 0xe0, 0x07, 0b0101_0000];
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        assert_eq!(zrle_decode(&palette, 4, 1, StreamMode::Fast).unwrap(), [red, green, red, green].concat());
+        let runs = [128, 0, 0xf8, 1, 0xe0, 0x07, 1];
+        assert_eq!(zrle_decode(&runs, 4, 1, StreamMode::Fast).unwrap(), [red, red, green, green].concat());
     }
 
     #[test]
@@ -662,34 +841,34 @@ mod tests {
         // 65x1 -> two tiles (64 + 1). Tile 1: solid red (B,G,R = 0,0,255). Tile 2: raw blue.
         let mut d = vec![1, 0, 0, 255];
         d.extend([0, 255, 0, 0]);
-        let o = zrle_decode(&d, 65, 1).unwrap();
+        let o = zrle_decode(&d, 65, 1, StreamMode::FullColor).unwrap();
         assert_eq!(&o[..4], &[255, 0, 0, 255]);
         assert_eq!(&o[64 * 4..], &[0, 0, 255, 255]);
 
         // 4x2 packed palette (red, blue), 1 bit per pixel, rows byte-aligned.
         let d = vec![2, 0, 0, 255, 255, 0, 0, 0b0101_0000, 0b1010_0000];
-        let o = zrle_decode(&d, 4, 2).unwrap();
+        let o = zrle_decode(&d, 4, 2, StreamMode::FullColor).unwrap();
         assert_eq!(&o[0..4], &[255, 0, 0, 255]); // idx 0
         assert_eq!(&o[4..8], &[0, 0, 255, 255]); // idx 1
         assert_eq!(&o[16..20], &[0, 0, 255, 255]); // row 2 idx 1
 
         // plain RLE: 8 pixels, run of 3 then 5 (length byte = run-1).
         let mut d = vec![128, 0, 0, 255, 2, 255, 0, 0, 4];
-        let o = zrle_decode(&d.split_off(0), 4, 2).unwrap();
+        let o = zrle_decode(&d.split_off(0), 4, 2, StreamMode::FullColor).unwrap();
         assert_eq!(&o[8..12], &[255, 0, 0, 255]);
         assert_eq!(&o[12..16], &[0, 0, 255, 255]);
 
         // palette RLE: palette size 2 (130), one run of 8 with index 1.
         let d = vec![130, 0, 0, 255, 255, 0, 0, 0x81, 7];
-        let o = zrle_decode(&d, 4, 2).unwrap();
+        let o = zrle_decode(&d, 4, 2, StreamMode::FullColor).unwrap();
         assert!(o.chunks(4).all(|p| p == [0, 0, 255, 255]));
     }
 
     #[test]
     fn zrle_garbage_is_an_error() {
-        assert!(zrle_decode(&[200], 4, 4).is_err()); // subencoding 200 w/o palette data
-        assert!(zrle_decode(&[], 4, 4).is_err());
-        assert!(zrle_decode(&[128, 0, 0, 0, 200], 2, 2).is_err()); // run past tile
+        assert!(zrle_decode(&[200], 4, 4, StreamMode::FullColor).is_err()); // subencoding 200 w/o palette data
+        assert!(zrle_decode(&[], 4, 4, StreamMode::FullColor).is_err());
+        assert!(zrle_decode(&[128, 0, 0, 0, 200], 2, 2, StreamMode::FullColor).is_err()); // run past tile
     }
 
     #[test]
@@ -698,7 +877,7 @@ mod tests {
         let mut data = vec![128, 0, 0, 255, 64, 255, 0, 0, 62];
         // A neighboring 1x2 raw tile, green on the first row and yellow on the second.
         data.extend([0, 0, 255, 0, 0, 255, 255]);
-        let out = zrle_decode(&data, 65, 2).unwrap();
+        let out = zrle_decode(&data, 65, 2, StreamMode::FullColor).unwrap();
         let pixel = |x: usize, y: usize| &out[(y * 65 + x) * 4..][..4];
         assert_eq!(pixel(63, 0), &[255, 0, 0, 255]);
         assert_eq!(pixel(64, 0), &[0, 255, 0, 255]);
@@ -735,7 +914,7 @@ mod tests {
             let mut times = Vec::new();
             for _ in 0..15 {
                 let start = Instant::now();
-                let decoded = zrle_decode(black_box(&data), w, h).unwrap();
+                let decoded = zrle_decode(black_box(&data), w, h, StreamMode::FullColor).unwrap();
                 black_box(&decoded);
                 times.push(start.elapsed());
             }
@@ -767,13 +946,13 @@ mod tests {
             }
             srv
         });
-        let (mut r, _w, _) = connect(c, &auth()).await.unwrap();
+        let (mut r, _w, _) = connect(c, &auth(), StreamMode::FullColor).await.unwrap();
         for want in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
             match r.next_event().await.unwrap() {
                 Event::Update { rgba, .. } => assert!(rgba.chunks(4).all(|p| p == want)),
                 e => panic!("{e:?}"),
             }
-            assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
+            assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
         }
     }
 }

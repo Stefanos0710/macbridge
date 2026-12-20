@@ -2,10 +2,11 @@
 //! The GUI and the MCP server share a cloneable `Handle`.
 
 use crate::keys;
-use crate::rfb::{self, Auth, AuthFailed, Event};
+use crate::rfb::{self, Auth, AuthFailed, Event, StreamMode, UpdateStats};
 use anyhow::{Context, Result, bail};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -121,6 +122,54 @@ enum Cmd {
     Pointer { x: u16, y: u16, buttons: u8 },
     Key { sym: u32, down: bool },
     SetConfig(Config),
+    SetMode(StreamMode),
+}
+
+#[derive(Default)]
+struct StreamStats {
+    samples: VecDeque<(Instant, UpdateStats)>,
+    encoding: Option<&'static str>,
+}
+
+pub struct StreamMetrics {
+    pub updates_per_second: usize,
+    pub megabits_per_second: f64,
+    pub encoding: Option<&'static str>,
+    pub receive_ms: Option<f64>,
+}
+
+impl StreamStats {
+    fn record(&mut self, update: UpdateStats) {
+        let now = Instant::now();
+        while self.samples.front().is_some_and(|(time, _)| now.duration_since(*time) >= Duration::from_secs(1)) {
+            self.samples.pop_front();
+        }
+        if update.encoding.is_some() {
+            self.encoding = update.encoding;
+        }
+        self.samples.push_back((now, update));
+    }
+
+    fn metrics(&self) -> StreamMetrics {
+        let now = Instant::now();
+        let recent = self.samples.iter().filter(|(time, _)| now.duration_since(*time) < Duration::from_secs(1));
+        let mut updates = 0;
+        let mut bytes = 0;
+        let mut seconds = 0.0;
+        for (_, sample) in recent {
+            if sample.encoding.is_some() {
+                updates += 1;
+                seconds += sample.receive_time.as_secs_f64();
+            }
+            bytes += sample.bytes;
+        }
+        StreamMetrics {
+            updates_per_second: updates,
+            megabits_per_second: bytes as f64 * 8.0 / 1_000_000.0,
+            encoding: self.encoding,
+            receive_ms: (updates > 0).then(|| seconds * 1000.0 / updates as f64),
+        }
+    }
 }
 
 struct Shared {
@@ -128,6 +177,7 @@ struct Shared {
     tx: mpsc::UnboundedSender<Cmd>,
     status: watch::Sender<Status>,
     frame_ready: watch::Sender<bool>,
+    stats: Mutex<StreamStats>,
     repaint: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Size of the last screenshot handed out; agent coordinates are relative to it.
     shot: Mutex<Option<(u32, u32)>>,
@@ -141,6 +191,7 @@ impl Shared {
             tx,
             status,
             frame_ready,
+            stats: Mutex::new(StreamStats::default()),
             repaint: OnceLock::new(),
             shot: Mutex::new(None),
         }
@@ -157,6 +208,7 @@ pub struct Handle(Arc<Shared>);
 
 enum Exit {
     NewConfig(Config),
+    NewMode(StreamMode),
     Closed,
 }
 
@@ -198,6 +250,14 @@ impl Handle {
         self.0.fb.lock().unwrap().resize(0, 0);
         *self.0.shot.lock().unwrap() = None;
         let _ = self.0.tx.send(Cmd::SetConfig(cfg));
+    }
+
+    pub fn set_stream_mode(&self, mode: StreamMode) {
+        let _ = self.0.tx.send(Cmd::SetMode(mode));
+    }
+
+    pub fn stream_metrics(&self) -> StreamMetrics {
+        self.0.stats.lock().unwrap().metrics()
     }
 
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
@@ -372,12 +432,18 @@ pub fn scale_point(p: (i32, i32), from: (u32, u32), to: (u32, u32)) -> (u16, u16
 
 async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Config) {
     let mut backoff = 1u64;
+    let mut mode = StreamMode::default();
     loop {
         sh.frame_ready.send_replace(false);
+        *sh.stats.lock().unwrap() = StreamStats::default();
         sh.set_status(Status::Connecting);
-        match once(&sh, &mut rx, &cfg).await {
+        match once(&sh, &mut rx, &cfg, mode).await {
             Ok(Exit::NewConfig(c)) => {
                 cfg = c;
+                backoff = 1;
+            }
+            Ok(Exit::NewMode(next)) => {
+                mode = next;
                 backoff = 1;
             }
             Ok(Exit::Closed) => return,
@@ -390,6 +456,7 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
                             cfg = c;
                             break;
                         }
+                        Some(Cmd::SetMode(next)) => mode = next,
                         Some(_) => {}
                         None => return,
                     }
@@ -406,6 +473,7 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
                         _ = &mut wait => break,
                         c = rx.recv() => match c {
                             Some(Cmd::SetConfig(c)) => { new = Some(c); break; }
+                            Some(Cmd::SetMode(next)) => { mode = next; new = Some(cfg.clone()); break; }
                             Some(_) => {}
                             None => return,
                         },
@@ -430,20 +498,20 @@ fn repaint(sh: &Shared) {
     }
 }
 
-async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config) -> Result<Exit> {
+async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, mode: StreamMode) -> Result<Exit> {
     let stream = timeout(Duration::from_secs(10), TcpStream::connect((cfg.host.as_str(), cfg.port)))
         .await
         .context("connect timed out")?
         .with_context(|| format!("cannot reach {}:{}", cfg.host, cfg.port))?;
     stream.set_nodelay(true).ok();
-    run_stream(sh, rx, cfg, stream).await
+    run_stream(sh, rx, cfg, stream, mode).await
 }
 
-async fn run_stream<S>(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, stream: S) -> Result<Exit>
+async fn run_stream<S>(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, stream: S, mode: StreamMode) -> Result<Exit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, &cfg.auth))
+    let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, &cfg.auth, mode))
         .await
         .context("login timed out")??;
     tracing::info!("vnc connected to {:?} ({}x{})", info.name, info.w, info.h);
@@ -471,7 +539,8 @@ where
             tokio::select! {
                 ev = erx.recv() => {
                     let ev = ev.context("connection closed")??;
-                    if ev == Event::UpdateComplete {
+                    if let Event::UpdateComplete(stats) = ev {
+                        sh.stats.lock().unwrap().record(stats);
                         let incremental = !full && (received_pixels || *sh.frame_ready.borrow());
                         sh.frame_ready.send_if_modified(|ready| {
                             let changed = *ready != incremental;
@@ -500,7 +569,7 @@ where
                                 sh.frame_ready.send_replace(false);
                                 sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: name.clone() });
                             }
-                            Event::UpdateComplete => unreachable!(),
+                            Event::UpdateComplete(_) => unreachable!(),
                         }
                     }
                     repaint(sh);
@@ -508,6 +577,7 @@ where
                 c = rx.recv() => match c {
                     None => return Ok(Exit::Closed),
                     Some(Cmd::SetConfig(c)) => return Ok(Exit::NewConfig(c)),
+                    Some(Cmd::SetMode(next)) => return Ok(Exit::NewMode(next)),
                     Some(Cmd::Pointer { x, y, buttons }) => writer.pointer(buttons, x, y).await?,
                     Some(Cmd::Key { sym, down }) => writer.key(sym, down).await?,
                 },
@@ -558,7 +628,7 @@ mod tests {
             let cfg = Config { host: String::new(), port: 0, auth: Auth { user: String::new(), pass: String::new() } };
             let session = tokio::spawn({
                 let sh = sh.clone();
-                async move { run_stream(&sh, &mut rx, &cfg, client).await }
+                async move { run_stream(&sh, &mut rx, &cfg, client, StreamMode::FullColor).await }
             });
 
             server.write_all(b"RFB 003.008\n").await.unwrap();

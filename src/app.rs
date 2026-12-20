@@ -2,6 +2,7 @@
 //! side panel for MCP and agent mode.
 
 use crate::agent::{Agent, AgentStatus};
+use crate::rfb::StreamMode;
 use crate::scale::{self, Mode};
 use crate::session::{Config, Handle, Status};
 use crate::ssh::Ssh;
@@ -86,6 +87,7 @@ pub struct App {
     tex: Option<TextureHandle>,
     tex_size: (usize, usize),
     mode: Mode,
+    stream_mode: StreamMode,
     side: bool,
     prompt: String,
     skip_perms: bool,
@@ -115,6 +117,7 @@ impl App {
             tex: None,
             tex_size: (0, 0),
             mode: Mode::Fit,
+            stream_mode: StreamMode::default(),
             side: true,
             prompt: String::new(),
             skip_perms: true,
@@ -480,6 +483,27 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(&mut self.mode, Mode::Actual, "1:1").on_hover_text("One remote pixel per physical display pixel");
                 ui.selectable_value(&mut self.mode, Mode::Fit, "Fit").on_hover_text("Fit the whole Mac screen into this window");
+                let previous = self.stream_mode;
+                egui::ComboBox::from_id_salt("stream_mode")
+                    .selected_text(match self.stream_mode { StreamMode::Fast => "Fast stream", StreamMode::FullColor => "Full color" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.stream_mode, StreamMode::Fast, "Fast stream (16-bit)")
+                            .on_hover_text("Lower bandwidth and prefer simpler compression");
+                        ui.selectable_value(&mut self.stream_mode, StreamMode::FullColor, "Full color (24-bit)")
+                            .on_hover_text("Preserve full color depth and prefer ZRLE compression");
+                    });
+                if let Some(live) = &self.live {
+                    if previous != self.stream_mode {
+                        live.screen.set_stream_mode(self.stream_mode);
+                    }
+                    if matches!(live.screen.status(), Status::Connected { .. }) {
+                        let metrics = live.screen.stream_metrics();
+                        let receive_time = metrics.receive_ms.map(|ms| format!("{ms:.0} ms receiving/decoding per update")).unwrap_or_else(|| "No active updates".into());
+                        ui.label(RichText::new(format!("{} upd/s · {:.1} Mb/s", metrics.updates_per_second, metrics.megabits_per_second)).small().weak())
+                            .on_hover_text(format!("{} · {receive_time}\nReceived framebuffer updates per second; drops to zero when the screen is idle", metrics.encoding.unwrap_or("Waiting for image data")));
+                        ui.ctx().request_repaint_after(Duration::from_secs(1));
+                    }
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new("Remote desktop").strong()).truncate());
                     if let Some(profile) = &self.active_profile {

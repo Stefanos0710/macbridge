@@ -77,4 +77,4 @@ Ein altes MacBook ist per Tailscale erreichbar und soll Build- und Test-Server w
 - **Keine persistente Shell-Sitzung**: `ssh_exec` hat dafür `cwd`; für Langläufer gibt es Modus 2.
 - **russh mit `ring`-Backend** statt aws-lc (spart NASM-Abhängigkeit auf Windows).
 - Mac im Test: Intel MacBook Pro, macOS 15.8, Display 2560x1600, Xcode vorhanden aber `xcrun simctl` nicht gefunden (Developer-Verzeichnis prüfen).
-- Nicht automatisch getestet: Maus-/Tastatureingabe direkt im GUI-Fenster (MCP-Eingaben gegen den Mac sind getestet).
+- Manuell gegen den echten Mac verifiziert: Eingabe im GUI-Fenster (Strg+Leertaste öffnet Spotlight, Tippen, Escape), MCP-Tools, und der Agent-Ablauf (start/status/log/stop) mit einem Platzhalter-`claude`. Nicht verifiziert: ein Lauf mit echtem `claude` (auf dem Mac nicht installiert) und Mausklicks im GUI-Fenster.

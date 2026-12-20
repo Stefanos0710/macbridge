@@ -14,9 +14,11 @@ macbridge combines a Mac screen-sharing client, SSH access and a local [Model Co
 | Feature | What it does |
 | --- | --- |
 | Remote desktop | Connect over VNC or Apple Screen Sharing, automatically reconnect, and switch between fit-to-window and pixel-perfect 1:1 viewing. |
+| Fast stream | Prefer lower-bandwidth 16-bit screen updates, with a full-color option and live receive statistics. |
 | Agent control | Let Claude Code or another MCP client take screenshots, click, type, scroll and run SSH commands. |
 | Detached sessions | Start a Claude Code task on the Mac through SSH. It keeps running in `screen` when the viewer disconnects. |
 | Saved connections | Save named Mac profiles with their address, port and username. Keep passwords and the MCP token in Windows Credential Manager. |
+| Power controls | Manage system sleep, display sleep and Low Power Mode over SSH. |
 
 ## Getting started
 
@@ -43,6 +45,12 @@ To rebuild and update an existing installation, run the installer again after pu
 ### Saved connections
 
 Open **Connections** in the toolbar to select an existing profile or add a new one. Use **Save profile** to keep its name, IP address or hostname, port and username without starting a connection. Passwords are optional when saving a profile. Leave the password field empty when connecting with a previously saved password. Existing installations automatically include their last saved connection in the profile list.
+
+### Screen stream and power controls
+
+The viewer starts in **Fast stream**, which requests 16-bit color and prefers Zlib compression. Choose **Full color** in the viewer toolbar for 24-bit color and the original ZRLE preference. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
+
+Open **Power settings** to disable or restore system sleep, wake the display, or refresh the Mac's power settings. **Power save** first attempts to keep the system awake, enables Low Power Mode when available, and sleeps the display. Changes to system settings require an administrator account on the Mac. Verify lid-closed access on your particular Mac; waking the display requires the Mac to remain reachable over SSH.
 
 ### 3. Connect Claude Code
 

@@ -5,8 +5,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
-use std::collections::VecDeque;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
 
 #[derive(Clone)]
 pub struct Auth {
@@ -31,6 +30,7 @@ pub enum Event {
     Resize { w: u16, h: u16 },
     Update { x: u16, y: u16, w: u16, h: u16, rgba: Vec<u8> },
     Copy { sx: u16, sy: u16, x: u16, y: u16, w: u16, h: u16 },
+    UpdateComplete,
 }
 
 #[derive(Debug, Clone)]
@@ -133,7 +133,7 @@ fn set_pixel_format() -> Vec<u8> {
 pub struct Reader<R> {
     r: R,
     zlib: flate2::Decompress,
-    queue: VecDeque<Event>,
+    remaining_rects: Option<u16>,
 }
 
 pub struct Writer<W> {
@@ -144,7 +144,7 @@ pub struct Writer<W> {
 pub async fn connect<S>(
     mut s: S,
     auth: &Auth,
-) -> Result<(Reader<ReadHalf<S>>, Writer<WriteHalf<S>>, ServerInfo)>
+) -> Result<(Reader<BufReader<ReadHalf<S>>>, Writer<WriteHalf<S>>, ServerInfo)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -209,7 +209,11 @@ where
 
     let (r, w_half) = split(s);
     Ok((
-        Reader { r, zlib: flate2::Decompress::new(true), queue: VecDeque::new() },
+        Reader {
+            r: BufReader::with_capacity(64 * 1024, r),
+            zlib: flate2::Decompress::new(true),
+            remaining_rects: None,
+        },
         Writer { w: w_half },
         ServerInfo { w, h, name },
     ))
@@ -242,11 +246,22 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// Next framebuffer event. Not cancel-safe: run it in its own task.
     pub async fn next_event(&mut self) -> Result<Event> {
         loop {
-            if let Some(e) = self.queue.pop_front() {
-                return Ok(e);
+            if let Some(remaining) = self.remaining_rects {
+                if remaining == 0 {
+                    self.remaining_rects = None;
+                    return Ok(Event::UpdateComplete);
+                }
+                self.remaining_rects = Some(remaining - 1);
+                if let Some(event) = self.read_rect().await? {
+                    return Ok(event);
+                }
+                continue;
             }
             match self.r.read_u8().await? {
-                0 => self.read_update().await?,
+                0 => {
+                    self.r.read_u8().await?;
+                    self.remaining_rects = Some(self.r.read_u16().await?);
+                }
                 1 => {
                     self.r.read_u8().await?;
                     let _first = self.r.read_u16().await?;
@@ -275,49 +290,51 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Ok(())
     }
 
-    async fn read_update(&mut self) -> Result<()> {
-        self.r.read_u8().await?;
-        let n = self.r.read_u16().await?;
-        for _ in 0..n {
-            let (x, y) = (self.r.read_u16().await?, self.r.read_u16().await?);
-            let (w, h) = (self.r.read_u16().await?, self.r.read_u16().await?);
-            let enc = self.r.read_i32().await?;
-            let px = w as usize * h as usize;
-            ensure!(px <= MAX_PIXELS, "rect too large");
-            match enc {
-                0 => {
-                    let mut buf = vec![0u8; px * 4];
-                    self.r.read_exact(&mut buf).await?;
-                    for p in buf.chunks_exact_mut(4) {
-                        p.swap(0, 2);
-                        p[3] = 255;
-                    }
-                    if px > 0 {
-                        self.queue.push_back(Event::Update { x, y, w, h, rgba: buf });
-                    }
+    async fn read_rect(&mut self) -> Result<Option<Event>> {
+        let (x, y) = (self.r.read_u16().await?, self.r.read_u16().await?);
+        let (w, h) = (self.r.read_u16().await?, self.r.read_u16().await?);
+        let enc = self.r.read_i32().await?;
+        let px = w as usize * h as usize;
+        ensure!(px <= MAX_PIXELS, "rect too large");
+        let event = match enc {
+            0 => {
+                let mut buf = vec![0u8; px * 4];
+                self.r.read_exact(&mut buf).await?;
+                for p in buf.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    p[3] = 255;
                 }
-                1 => {
-                    let (sx, sy) = (self.r.read_u16().await?, self.r.read_u16().await?);
-                    if px > 0 {
-                        self.queue.push_back(Event::Copy { sx, sy, x, y, w, h });
-                    }
+                if px > 0 {
+                    Some(Event::Update { x, y, w, h, rgba: buf })
+                } else {
+                    None
                 }
-                16 => {
-                    let len = self.r.read_u32().await? as usize;
-                    ensure!(len <= MAX_ZLIB, "ZRLE block too large");
-                    let mut z = vec![0u8; len];
-                    self.r.read_exact(&mut z).await?;
-                    if px > 0 {
-                        let raw = self.inflate(&z, px * 4 + 4096)?;
-                        let rgba = zrle_decode(&raw, w as usize, h as usize)?;
-                        self.queue.push_back(Event::Update { x, y, w, h, rgba });
-                    }
-                }
-                -223 => self.queue.push_back(Event::Resize { w, h }),
-                e => bail!("unsupported encoding {e}"),
             }
-        }
-        Ok(())
+            1 => {
+                let (sx, sy) = (self.r.read_u16().await?, self.r.read_u16().await?);
+                if px > 0 {
+                    Some(Event::Copy { sx, sy, x, y, w, h })
+                } else {
+                    None
+                }
+            }
+            16 => {
+                let len = self.r.read_u32().await? as usize;
+                ensure!(len <= MAX_ZLIB, "ZRLE block too large");
+                let mut z = vec![0u8; len];
+                self.r.read_exact(&mut z).await?;
+                if px > 0 {
+                    let raw = self.inflate(&z, px * 4 + 4096)?;
+                    let rgba = zrle_decode(&raw, w as usize, h as usize)?;
+                    Some(Event::Update { x, y, w, h, rgba })
+                } else {
+                    None
+                }
+            }
+            -223 => Some(Event::Resize { w, h }),
+            e => bail!("unsupported encoding {e}"),
+        };
+        Ok(event)
     }
 
     fn inflate(&mut self, data: &[u8], cap: usize) -> Result<Vec<u8>> {
@@ -501,6 +518,7 @@ mod tests {
         );
         assert_eq!(r.next_event().await.unwrap(), Event::Copy { sx: 1, sy: 0, x: 0, y: 1, w: 2, h: 1 });
         assert_eq!(r.next_event().await.unwrap(), Event::Resize { w: 8, h: 4 });
+        assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
         let _ = t.await;
     }
 
@@ -516,6 +534,34 @@ mod tests {
         });
         let (mut r, _w, _) = connect(c, &auth()).await.unwrap();
         assert!(r.next_event().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn first_rectangle_arrives_before_the_rest_of_the_update() {
+        let (c, mut srv) = duplex(1 << 20);
+        let (next_tx, next_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            none_server(&mut srv, 4, 2).await;
+            let mut first = vec![0u8, 0, 0, 2];
+            first.extend(rect_hdr(0, 0, 1, 1, 0));
+            first.extend([10, 20, 30, 0]);
+            srv.write_all(&first).await.unwrap();
+            next_rx.await.unwrap();
+            let mut second = rect_hdr(1, 0, 1, 1, 0);
+            second.extend([40, 50, 60, 0]);
+            srv.write_all(&second).await.unwrap();
+            // A server can complete an incremental update with no rectangles.
+            srv.write_all(&[0, 0, 0, 0]).await.unwrap();
+            srv
+        });
+        let (mut r, _w, _) = connect(c, &auth()).await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), r.next_event()).await.unwrap().unwrap();
+        assert_eq!(first, Event::Update { x: 0, y: 0, w: 1, h: 1, rgba: vec![30, 20, 10, 255] });
+        next_tx.send(()).unwrap();
+        assert_eq!(r.next_event().await.unwrap(), Event::Update { x: 1, y: 0, w: 1, h: 1, rgba: vec![60, 50, 40, 255] });
+        assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
+        assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -658,6 +704,7 @@ mod tests {
                 Event::Update { rgba, .. } => assert!(rgba.chunks(4).all(|p| p == want)),
                 e => panic!("{e:?}"),
             }
+            assert_eq!(r.next_event().await.unwrap(), Event::UpdateComplete);
         }
     }
 }

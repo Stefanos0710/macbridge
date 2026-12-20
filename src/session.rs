@@ -6,6 +6,7 @@ use crate::rfb::{self, Auth, AuthFailed, Event};
 use anyhow::{Context, Result, bail};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
@@ -122,6 +123,7 @@ struct Shared {
     fb: Mutex<Frame>,
     tx: mpsc::UnboundedSender<Cmd>,
     status: watch::Sender<Status>,
+    frame_ready: watch::Sender<bool>,
     repaint: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Size of the last screenshot handed out; agent coordinates are relative to it.
     shot: Mutex<Option<(u32, u32)>>,
@@ -129,10 +131,12 @@ struct Shared {
 
 impl Shared {
     fn new(tx: mpsc::UnboundedSender<Cmd>, status: watch::Sender<Status>) -> Self {
+        let (frame_ready, _) = watch::channel(false);
         Shared {
             fb: Mutex::new(Frame::new(0, 0)),
             tx,
             status,
+            frame_ready,
             repaint: OnceLock::new(),
             shot: Mutex::new(None),
         }
@@ -215,6 +219,13 @@ impl Handle {
             Ok(r) => r,
             Err(_) => bail!("not connected to the Mac ({:?})", self.status()),
         }
+    }
+
+    /// The initial framebuffer request must finish before a complete screenshot is available.
+    pub async fn wait_frame(&self, max: Duration) -> Result<()> {
+        let mut ready = self.0.frame_ready.subscribe();
+        let _ = timeout(max, ready.wait_for(|ready| *ready)).await.context("initial framebuffer timed out")??;
+        Ok(())
     }
 
     /// Agent coordinates (in the last screenshot's pixel space) -> framebuffer pixel.
@@ -305,6 +316,7 @@ impl Handle {
     /// PNG of the whole screen, at most `max_w` wide. Returns (png, (width, height)).
     pub async fn screenshot_png(&self, max_w: u32) -> Result<(Vec<u8>, (u32, u32))> {
         self.wait_connected(Duration::from_secs(5)).await?;
+        self.wait_frame(Duration::from_secs(5)).await?;
         let (w, h, px) = {
             let f = self.0.fb.lock().unwrap();
             (f.w as u32, f.h as u32, f.px.clone())
@@ -352,6 +364,7 @@ pub fn scale_point(p: (i32, i32), from: (u32, u32), to: (u32, u32)) -> (u16, u16
 async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Config) {
     let mut backoff = 1u64;
     loop {
+        sh.frame_ready.send_replace(false);
         sh.set_status(Status::Connecting);
         match once(&sh, &mut rx, &cfg).await {
             Ok(Exit::NewConfig(c)) => {
@@ -414,13 +427,21 @@ async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Con
         .context("connect timed out")?
         .with_context(|| format!("cannot reach {}:{}", cfg.host, cfg.port))?;
     stream.set_nodelay(true).ok();
+    run_stream(sh, rx, cfg, stream).await
+}
+
+async fn run_stream<S>(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, stream: S) -> Result<Exit>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, &cfg.auth))
         .await
         .context("login timed out")??;
     tracing::info!("vnc connected to {:?} ({}x{})", info.name, info.w, info.h);
     let (mut fw, mut fh) = (info.w, info.h);
+    let name = info.name;
     sh.fb.lock().unwrap().resize(fw as usize, fh as usize);
-    sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: info.name });
+    sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: name.clone() });
     repaint(sh);
     writer.request(false, 0, 0, fw, fh).await?;
 
@@ -435,30 +456,45 @@ async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Con
         }
     });
     let res: Result<Exit> = async {
+        let mut full = false;
+        let mut received_pixels = false;
         loop {
             tokio::select! {
                 ev = erx.recv() => {
                     let ev = ev.context("connection closed")??;
-                    let mut full = false;
+                    if ev == Event::UpdateComplete {
+                        let incremental = !full && (received_pixels || *sh.frame_ready.borrow());
+                        sh.frame_ready.send_if_modified(|ready| {
+                            let changed = *ready != incremental;
+                            *ready = incremental;
+                            changed
+                        });
+                        // One new request per completed update, including empty updates.
+                        writer.request(incremental, 0, 0, fw, fh).await?;
+                        full = false;
+                        received_pixels = false;
+                        continue;
+                    }
                     {
                         let mut f = sh.fb.lock().unwrap();
                         match ev {
-                            Event::Update { x, y, w, h, rgba } => f.blit(x as _, y as _, w as _, h as _, &rgba),
+                            Event::Update { x, y, w, h, rgba } => {
+                                f.blit(x as _, y as _, w as _, h as _, &rgba);
+                                received_pixels = true;
+                            }
                             Event::Copy { sx, sy, x, y, w, h } => f.copy(sx as _, sy as _, x as _, y as _, w as _, h as _),
                             Event::Resize { w, h } => {
                                 f.resize(w as _, h as _);
                                 (fw, fh) = (w, h);
                                 full = true;
+                                received_pixels = false;
+                                sh.frame_ready.send_replace(false);
+                                sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: name.clone() });
                             }
+                            Event::UpdateComplete => unreachable!(),
                         }
                     }
-                    if full {
-                        sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: String::new() });
-                    }
                     repaint(sh);
-                    if erx.is_empty() {
-                        writer.request(!full, 0, 0, fw, fh).await?;
-                    }
                 }
                 c = rx.recv() => match c {
                     None => return Ok(Exit::Closed),
@@ -477,6 +513,91 @@ async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn framebuffer_requests_resume_after_empty_updates_and_resize() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+        async fn expect_request(server: &mut DuplexStream, incremental: bool, w: u16, h: u16) {
+            let mut req = [0; 10];
+            server.read_exact(&mut req).await.unwrap();
+            let [w1, w2] = w.to_be_bytes();
+            let [h1, h2] = h.to_be_bytes();
+            assert_eq!(req, [3, incremental as u8, 0, 0, 0, 0, w1, w2, h1, h2]);
+        }
+
+        fn rect(w: u16, h: u16, encoding: i32) -> Vec<u8> {
+            let mut result = vec![0; 4];
+            result.extend(w.to_be_bytes());
+            result.extend(h.to_be_bytes());
+            result.extend(encoding.to_be_bytes());
+            result
+        }
+
+        async fn full_update(server: &mut DuplexStream, w: u16, h: u16) {
+            let mut update = vec![0, 0, 0, 1];
+            update.extend(rect(w, h, 0));
+            update.extend([0, 0, 255, 0].repeat(w as usize * h as usize));
+            server.write_all(&update).await.unwrap();
+        }
+
+        timeout(Duration::from_secs(3), async {
+            let (client, mut server) = duplex(4096);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (status, _) = watch::channel(Status::Connecting);
+            let sh = Arc::new(Shared::new(tx, status));
+            let cfg = Config { host: String::new(), port: 0, auth: Auth { user: String::new(), pass: String::new() } };
+            let session = tokio::spawn({
+                let sh = sh.clone();
+                async move { run_stream(&sh, &mut rx, &cfg, client).await }
+            });
+
+            server.write_all(b"RFB 003.008\n").await.unwrap();
+            server.read_exact(&mut [0; 12]).await.unwrap();
+            server.write_all(&[1, 1]).await.unwrap();
+            assert_eq!(server.read_u8().await.unwrap(), 1);
+            server.write_u32(0).await.unwrap();
+            assert_eq!(server.read_u8().await.unwrap(), 1);
+            server.write_u16(2).await.unwrap();
+            server.write_u16(2).await.unwrap();
+            server.write_all(&[0; 16]).await.unwrap();
+            server.write_u32(1).await.unwrap();
+            server.write_all(b"t").await.unwrap();
+            server.read_exact(&mut [0; 20]).await.unwrap(); // SetPixelFormat
+            assert_eq!(server.read_u8().await.unwrap(), 2); // SetEncodings
+            server.read_u8().await.unwrap();
+            let count = server.read_u16().await.unwrap() as usize;
+            server.read_exact(&mut vec![0; count * 4]).await.unwrap();
+
+            expect_request(&mut server, false, 2, 2).await;
+            server.write_all(&[0, 0, 0, 0]).await.unwrap();
+            expect_request(&mut server, false, 2, 2).await;
+            assert!(!*sh.frame_ready.borrow());
+            full_update(&mut server, 2, 2).await;
+            expect_request(&mut server, true, 2, 2).await;
+            assert!(*sh.frame_ready.borrow());
+
+            let mut resize = vec![0, 0, 0, 2];
+            resize.extend(rect(3, 2, -223));
+            resize.extend(rect(1, 1, 0));
+            resize.extend([0, 0, 255, 0]);
+            server.write_all(&resize).await.unwrap();
+            expect_request(&mut server, false, 3, 2).await;
+            assert!(!*sh.frame_ready.borrow());
+            server.write_all(&[0, 0, 0, 0]).await.unwrap();
+            expect_request(&mut server, false, 3, 2).await;
+            assert!(!*sh.frame_ready.borrow());
+
+            full_update(&mut server, 3, 2).await;
+            expect_request(&mut server, true, 3, 2).await;
+            server.write_all(&[0, 0, 0, 0]).await.unwrap();
+            expect_request(&mut server, true, 3, 2).await;
+            assert!(*sh.frame_ready.borrow());
+            assert_eq!(sh.fb.lock().unwrap().region(0, 0, 3, 2), [255, 0, 0, 255].repeat(6));
+            drop(server);
+            assert!(session.await.unwrap().is_err());
+        }).await.unwrap();
+    }
 
     #[test]
     fn blit_clips_to_framebuffer() {

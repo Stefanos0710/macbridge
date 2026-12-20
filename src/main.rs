@@ -67,6 +67,9 @@ enum Cmd {
         out: String,
         #[arg(long, default_value_t = 1280)]
         max_width: u32,
+        /// Use a password supplied through an environment variable for this probe only.
+        #[arg(long)]
+        password_env: Option<String>,
     },
 }
 
@@ -154,15 +157,22 @@ async fn main() -> Result<()> {
             let r = ssh::Ssh::new(&cfg).exec(&command, cwd.as_deref(), Duration::from_secs(timeout)).await?;
             print!("{}", r.render());
         }
-        Some(Cmd::Probe { out, max_width }) => {
-            let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;
+        Some(Cmd::Probe { out, max_width, password_env }) => {
+            let cfg = match password_env {
+                Some(name) => creds::load_with_password(&std::env::var(name).context("probe password environment variable missing")?)?,
+                None => creds::load().context("no saved login, run `macbridge setup` first")?,
+            };
+            let start = std::time::Instant::now();
             let h = session::Handle::spawn(cfg);
             if let Err(e) = h.wait_connected(Duration::from_secs(25)).await {
                 bail!("{e:#}");
             }
-            println!("status: {:?}", h.status());
-            tokio::time::sleep(Duration::from_secs(2)).await; // let the first frame arrive
+            println!("status: {:?} (connected in {:?})", h.status(), start.elapsed());
+            h.wait_frame(Duration::from_secs(25)).await?;
+            println!("first frame: {:?}", start.elapsed());
+            let encode = std::time::Instant::now();
             let (png, (w, hgt)) = h.screenshot_png(max_width).await?;
+            println!("screenshot encoding: {:?}", encode.elapsed());
             std::fs::write(&out, png)?;
             println!("wrote {out} ({w}x{hgt})");
         }

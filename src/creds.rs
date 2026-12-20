@@ -35,9 +35,17 @@ pub fn save(s: &Saved, pass: &str) -> Result<()> {
 
 /// Saved connection settings plus password, if setup was done before.
 pub fn load() -> Option<Config> {
-    let s: Saved = serde_json::from_slice(&std::fs::read(config_path().ok()?).ok()?).ok()?;
+    let s = load_saved().ok()?;
     let pass = keyring::Entry::new(SERVICE, &account(&s)).ok()?.get_password().ok()?;
     Some(to_config(&s, &pass))
+}
+
+fn load_saved() -> Result<Saved> {
+    Ok(serde_json::from_slice(&std::fs::read(config_path()?)?)?)
+}
+
+pub fn load_with_password(pass: &str) -> Result<Config> {
+    Ok(to_config(&load_saved()?, pass))
 }
 
 /// Bearer token for the local MCP endpoint; created on first use, kept in the credential store.

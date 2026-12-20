@@ -45,6 +45,11 @@ enum Cmd {
         #[arg(long, default_value_t = mcp::DEFAULT_PORT)]
         port: u16,
     },
+    /// Long-running Claude Code on the Mac (detached in `screen`).
+    Agent {
+        #[command(subcommand)]
+        action: AgentCmd,
+    },
     /// Run a shell command on the Mac over SSH (login shell).
     Exec {
         command: String,
@@ -60,6 +65,22 @@ enum Cmd {
         #[arg(long, default_value_t = 1280)]
         max_width: u32,
     },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    Start {
+        prompt: String,
+        /// Pass --dangerously-skip-permissions (dedicated Mac only)
+        #[arg(long)]
+        skip_permissions: bool,
+    },
+    Status,
+    Log {
+        #[arg(long, default_value_t = 50)]
+        lines: u32,
+    },
+    Stop,
 }
 
 #[tokio::main]
@@ -81,6 +102,22 @@ async fn main() -> Result<()> {
             let screen = session::Handle::spawn(cfg);
             println!("MCP on http://127.0.0.1:{port}/mcp\nadd it to Claude Code with:\n  {}", mcp::client_command(port, &token));
             mcp::serve(screen, ssh, port, token).await?;
+        }
+        Some(Cmd::Agent { action }) => {
+            let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;
+            let agent = agent::Agent::new(ssh::Ssh::new(&cfg));
+            match action {
+                AgentCmd::Start { prompt, skip_permissions } => {
+                    agent.start(&prompt, skip_permissions).await?;
+                    println!("started");
+                }
+                AgentCmd::Status => println!("{:?}", agent.status().await?),
+                AgentCmd::Log { lines } => print!("{}", agent.log(lines).await?),
+                AgentCmd::Stop => {
+                    agent.stop().await?;
+                    println!("stopped");
+                }
+            }
         }
         Some(Cmd::Exec { command, cwd, timeout }) => {
             let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;

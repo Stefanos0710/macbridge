@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[allow(dead_code)]
 mod agent;
 mod app;
@@ -83,8 +85,35 @@ enum AgentCmd {
     Stop,
 }
 
+/// The release exe is a GUI-subsystem program (no console flash on double-click). When started from a
+/// terminal without redirected output, attach to that terminal so CLI commands still print.
+#[cfg(windows)]
+fn attach_console() {
+    unsafe extern "system" {
+        fn GetStdHandle(n: u32) -> isize;
+        fn SetStdHandle(n: u32, h: isize) -> i32;
+        fn AttachConsole(pid: u32) -> i32;
+        fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const u8, disp: u32, flags: u32, tmpl: isize) -> isize;
+    }
+    const OUT: u32 = -11i32 as u32;
+    const ERR: u32 = -12i32 as u32;
+    let bad = |h: isize| h == 0 || h == -1;
+    unsafe {
+        if bad(GetStdHandle(OUT)) && bad(GetStdHandle(ERR)) && AttachConsole(u32::MAX) != 0 {
+            let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+            let h = CreateFileW(name.as_ptr(), 0xC000_0000, 3, std::ptr::null(), 3, 0, 0);
+            if !bad(h) {
+                SetStdHandle(OUT, h);
+                SetStdHandle(ERR, h);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_console();
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     match Cli::parse().cmd {
         Some(Cmd::Setup { host, port, user, password_env }) => {
@@ -137,14 +166,6 @@ async fn main() -> Result<()> {
             println!("wrote {out} ({w}x{hgt})");
         }
         None => {
-            #[cfg(windows)]
-            {
-                // GUI mode: drop the console window that Windows attaches to a console-subsystem exe.
-                unsafe extern "system" {
-                    fn FreeConsole() -> i32;
-                }
-                unsafe { FreeConsole() };
-            }
             let rt = tokio::runtime::Handle::current();
             let opts = eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()

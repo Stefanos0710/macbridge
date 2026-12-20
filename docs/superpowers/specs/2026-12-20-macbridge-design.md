@@ -1,6 +1,6 @@
 # macbridge — Design
 
-Status: Entwurf, wartet auf Freigabe. Datum: 2026-12-20.
+Status: umgesetzt, siehe Abweichungen am Ende. Datum: 2026-12-20.
 
 ## Zweck (warum)
 
@@ -68,3 +68,13 @@ Ein altes MacBook ist per Tailscale erreichbar und soll Build- und Test-Server w
 
 - Je Werkzeug ein Smoke-Test gegen den echten Mac (Screenshot hat erwartete Größe, `ssh_exec echo ok` liefert Exit-Code 0).
 - Ein Unit-Test für die Koordinatenumrechnung Fenster→Mac (hier ist der 3x-Fehler zu Hause).
+
+## Abweichungen bei der Umsetzung
+
+- **Eigener RFB-Client** statt Crate: macOS Screen Sharing nutzt Apple-Auth (Typ 30, Benutzername + Passwort); gegen den echten Mac verifiziert. Encodings: Raw, CopyRect, ZRLE, DesktopSize.
+- **`screen` statt `tmux`** für Modus 2: auf dem Mac ist `screen` vorinstalliert, `tmux` nicht.
+- **MCP nur über HTTP** (kein `--stdio`-Weiterleiter): Claude Code spricht HTTP direkt.
+- **Keine persistente Shell-Sitzung**: `ssh_exec` hat dafür `cwd`; für Langläufer gibt es Modus 2.
+- **russh mit `ring`-Backend** statt aws-lc (spart NASM-Abhängigkeit auf Windows).
+- Mac im Test: Intel MacBook Pro, macOS 15.8, Display 2560x1600, Xcode vorhanden aber `xcrun simctl` nicht gefunden (Developer-Verzeichnis prüfen).
+- Nicht automatisch getestet: Maus-/Tastatureingabe direkt im GUI-Fenster (MCP-Eingaben gegen den Mac sind getestet).

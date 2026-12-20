@@ -2,7 +2,6 @@
 //! side panel for MCP and agent mode.
 
 use crate::agent::{Agent, AgentStatus};
-use crate::rfb::Auth;
 use crate::scale::{self, Mode};
 use crate::session::{Config, Handle, Status};
 use crate::ssh::Ssh;
@@ -26,15 +25,39 @@ struct Live {
     screen: Handle,
     ssh: Arc<Ssh>,
     agent: Arc<Agent>,
+    poll: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Default)]
 struct Form {
+    name: String,
     host: String,
     port: String,
     user: String,
     pass: String,
     error: String,
+    notice: String,
+}
+
+impl Form {
+    fn new_connection() -> Self {
+        Self { port: "5900".into(), ..Default::default() }
+    }
+
+    fn from_profile(profile: &creds::Profile) -> Self {
+        Self {
+            name: profile.name.clone(),
+            host: profile.connection.host.clone(),
+            port: profile.connection.port.to_string(),
+            user: profile.connection.user.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn connection(&self) -> Option<creds::Saved> {
+        let port = self.port.trim().parse::<u16>().ok().filter(|port| *port > 0)?;
+        Some(creds::Saved { host: self.host.trim().into(), port, user: self.user.trim().into() })
+    }
 }
 
 /// Written by background tasks, read by the UI thread.
@@ -51,6 +74,8 @@ struct Bg {
 pub struct App {
     rt: tokio::runtime::Handle,
     form: Form,
+    profiles: Vec<creds::Profile>,
+    active_profile: Option<creds::Profile>,
     live: Option<Live>,
     bg: Arc<Mutex<Bg>>,
     token: String,
@@ -76,7 +101,9 @@ impl App {
         let token = creds::mcp_token().unwrap_or_default();
         let mut app = App {
             rt,
-            form: Form { port: "5900".into(), ..Default::default() },
+            form: Form::new_connection(),
+            profiles: Vec::new(),
+            active_profile: None,
             live: None,
             bg: Arc::new(Mutex::new(Bg::default())),
             mcp_cmd: mcp::client_command(mcp::DEFAULT_PORT, &token),
@@ -94,11 +121,18 @@ impl App {
             mods: egui::Modifiers::NONE,
             scroll_acc: 0.0,
         };
-        if let Some(cfg) = creds::load() {
-            app.form.host = cfg.host.clone();
-            app.form.port = cfg.port.to_string();
-            app.form.user = cfg.auth.user.clone();
-            app.start(cfg, &cc.egui_ctx);
+        match creds::connections() {
+            Ok(Some(connections)) => {
+                let active = connections.active_profile();
+                app.profiles = connections.profiles;
+                app.form = Form::from_profile(&active);
+                if let Ok(cfg) = creds::profile_config(&active.connection) {
+                    app.active_profile = Some(active);
+                    app.start(cfg, &cc.egui_ctx);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => app.form.error = format!("Could not load connections: {error:#}"),
         }
         app
     }
@@ -120,66 +154,117 @@ impl App {
         });
 
         // Poll the agent every few seconds.
-        let (a, bg, ctx) = (agent.clone(), self.bg.clone(), ctx.clone());
-        self.rt.spawn(async move {
-            loop {
-                match a.status().await {
-                    Ok(st) => {
-                        let log = a.log(200).await.unwrap_or_default();
-                        let mut b = bg.lock().unwrap();
-                        b.agent = st;
-                        b.agent_checked = true;
-                        b.agent_error.clear();
-                        b.log = log;
-                    }
-                    Err(error) => {
-                        let mut b = bg.lock().unwrap();
-                        b.agent_checked = false;
-                        b.agent_error = format!("{error:#}");
-                    }
-                }
-                ctx.request_repaint();
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
-        });
-        self.live = Some(Live { screen, ssh, agent });
+        let poll = self.rt.spawn(poll_agent(agent.clone(), self.bg.clone(), ctx.clone()));
+        self.live = Some(Live { screen, ssh, agent, poll });
     }
 
-    fn submit_form(&mut self, ctx: &egui::Context) {
-        let port: u16 = match self.form.port.trim().parse() {
-            Ok(p) => p,
-            Err(_) => {
-                self.form.error = "port must be a number (usually 5900)".into();
+    fn save_form(&mut self, ctx: &egui::Context, connect: bool) {
+        self.form.error.clear();
+        self.form.notice.clear();
+        let Some(saved) = self.form.connection() else {
+            self.form.error = "Enter a valid port from 1 to 65535 (usually 5900).".into();
+            return;
+        };
+        let f = &self.form;
+        if saved.host.is_empty() || saved.user.is_empty() {
+            self.form.error = "Mac address and username are required.".into();
+            return;
+        }
+        let supplied_pass = (!f.pass.is_empty()).then_some(f.pass.as_str());
+        let cfg = if connect {
+            let config = match supplied_pass {
+                Some(pass) => Ok(creds::to_config(&saved, pass)),
+                None => creds::profile_config(&saved),
+            };
+            match config {
+                Ok(cfg) => Some(cfg),
+                Err(error) => {
+                    self.form.error = format!("{error:#}");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let connections = match creds::save_profile(&saved, Some(&f.name), supplied_pass, connect) {
+            Ok(connections) => connections,
+            Err(error) => {
+                self.form.error = format!("Could not save connection: {error:#}");
                 return;
             }
         };
-        let f = &self.form;
-        if f.host.trim().is_empty() || f.user.trim().is_empty() {
-            self.form.error = "host and user are required".into();
-            return;
+        self.profiles = connections.profiles;
+        let profile = self.profiles.iter().find(|p| p.connection == saved).unwrap().clone();
+        self.form = Form::from_profile(&profile);
+        if let Some(cfg) = cfg {
+            self.active_profile = Some(profile);
+            self.connect(cfg, ctx);
+            self.changing_login = false;
+        } else {
+            if self.active_profile.as_ref().is_some_and(|p| p.connection == saved) {
+                self.active_profile = Some(profile);
+            }
+            self.form.notice = "Connection saved.".into();
         }
-        let saved = creds::Saved { host: f.host.trim().into(), port, user: f.user.trim().into() };
-        if let Err(e) = creds::save(&saved, &f.pass) {
-            self.form.error = format!("could not save login: {e:#}");
-            return;
-        }
-        let cfg = Config { host: saved.host, port, auth: Auth { user: saved.user, pass: f.pass.clone() } };
-        match &self.live {
+    }
+
+    fn connect(&mut self, cfg: Config, ctx: &egui::Context) {
+        match &mut self.live {
             Some(l) => {
+                l.poll.abort();
                 l.screen.reconnect(cfg.clone());
                 let ssh = l.ssh.clone();
-                self.rt.spawn(async move { ssh.update(&cfg).await });
+                self.tex = None;
+                self.tex_size = (0, 0);
+                self.last_ptr = None;
+                self.mods = egui::Modifiers::NONE;
+                self.scroll_acc = 0.0;
+                {
+                    let mut bg = self.bg.lock().unwrap();
+                    bg.agent = AgentStatus::default();
+                    bg.agent_checked = false;
+                    bg.agent_error.clear();
+                    bg.log.clear();
+                    bg.note.clear();
+                }
+                let (agent, bg, ctx) = (l.agent.clone(), self.bg.clone(), ctx.clone());
+                l.poll = self.rt.spawn(async move {
+                    ssh.update(&cfg).await;
+                    poll_agent(agent, bg, ctx).await;
+                });
             }
             None => self.start(cfg, ctx),
         }
-        self.form.pass.clear();
-        self.form.error.clear();
-        self.changing_login = false;
+    }
+
+    fn connection_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self.form.connection();
+        let selected = self.profiles.iter().find(|p| Some(&p.connection) == current.as_ref());
+        let mut choice = None;
+        ui.label("Saved connections");
+        egui::ComboBox::from_id_salt("saved-connections")
+            .width(ui.available_width())
+            .selected_text(selected.map(|p| p.name.as_str()).unwrap_or("New connection"))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(selected.is_none(), "+ New connection").clicked() {
+                    choice = Some(Form::new_connection());
+                }
+                for profile in &self.profiles {
+                    let connection = &profile.connection;
+                    let label = format!("{} — {}@{}:{}", profile.name, connection.user, connection.host, connection.port);
+                    if ui.selectable_label(Some(connection) == current.as_ref(), label).clicked() {
+                        choice = Some(Form::from_profile(profile));
+                    }
+                }
+            });
+        if let Some(form) = choice {
+            self.form = form;
+        }
     }
 
     fn connect_form(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let top_pad = ((ui.available_height() - 560.0) * 0.4).max(20.0);
+        let top_pad = ((ui.available_height() - 700.0) * 0.4).max(12.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(top_pad);
@@ -189,11 +274,16 @@ impl App {
                 ui.set_max_width(440.0);
                 card().show(ui, |ui| {
                     ui.set_min_width(360.0);
-                    ui.label(RichText::new(if self.live.is_some() { "Connection settings" } else { "Connect to your Mac" }).size(20.0).strong());
-                    ui.label(RichText::new("Use your Mac's network address and login credentials.").weak());
+                    ui.label(RichText::new("Connections").size(20.0).strong());
+                    ui.label(RichText::new("Choose a saved Mac or add a new connection.").weak());
                     ui.add_space(10.0);
                     let mut submit = false;
+                    let mut save = false;
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        self.connection_picker(ui);
+                        ui.separator();
+                        ui.label("Connection name");
+                        ui.add(egui::TextEdit::singleline(&mut self.form.name).hint_text("e.g. MacBook Pro").desired_width(f32::INFINITY));
                         ui.label("Mac address");
                         ui.add(egui::TextEdit::singleline(&mut self.form.host).hint_text("100.x.y.z or hostname").desired_width(f32::INFINITY));
                         ui.label("Screen Sharing port");
@@ -201,21 +291,32 @@ impl App {
                         ui.label("Mac username");
                         ui.add(egui::TextEdit::singleline(&mut self.form.user).hint_text("Username").desired_width(f32::INFINITY));
                         ui.label("Password");
-                        let response = ui.add(egui::TextEdit::singleline(&mut self.form.pass).password(true).desired_width(f32::INFINITY));
+                        let response = ui.add(egui::TextEdit::singleline(&mut self.form.pass).password(true).hint_text("Leave blank to reuse saved password").desired_width(f32::INFINITY));
                         submit = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.add_space(8.0);
-                        if ui.add_sized([ui.available_width(), 38.0], primary_button("Connect")).clicked() {
+                        if ui.add_sized([ui.available_width(), 38.0], primary_button("Save & connect")).clicked() {
                             submit = true;
+                        }
+                        if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("Save profile")).clicked() {
+                            save = true;
                         }
                         if !self.form.error.is_empty() {
                             ui.colored_label(BAD, &self.form.error);
                         }
-                        ui.label(RichText::new("Saved to Windows Credential Manager. Reconnects on launch.").weak().small());
+                        if !self.form.notice.is_empty() {
+                            ui.colored_label(OK, &self.form.notice);
+                        }
+                        ui.label(RichText::new("Passwords stay in Windows Credential Manager. The last connected Mac opens on launch.").weak().small());
                     });
                     if submit {
-                        self.submit_form(&ctx);
+                        self.save_form(&ctx, true);
+                    } else if save {
+                        self.save_form(&ctx, false);
                     }
                     if self.live.is_some() && ui.button("Cancel").clicked() {
+                        if let Some(profile) = &self.active_profile {
+                            self.form = Form::from_profile(profile);
+                        }
                         self.changing_login = false;
                     }
                 });
@@ -259,7 +360,13 @@ impl App {
                 Self::connection_status(ui, &live.screen.status());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Settings").on_hover_text("Change your Mac connection").clicked() {
+                if ui.button("Connections").on_hover_text("Save, select or change Mac connections").clicked() {
+                    if let Ok(Some(connections)) = creds::connections() {
+                        self.profiles = connections.profiles;
+                    }
+                    if let Some(profile) = &self.active_profile {
+                        self.form = Form::from_profile(profile);
+                    }
                     self.changing_login = true;
                 }
                 ui.toggle_value(&mut self.side, "Agent & MCP");
@@ -373,7 +480,11 @@ impl App {
                 ui.selectable_value(&mut self.mode, Mode::Fit, "Fit").on_hover_text("Fit the whole Mac screen into this window");
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new("Remote desktop").strong()).truncate());
-                    ui.add(egui::Label::new(RichText::new(&self.form.host).weak().small()).truncate()).on_hover_text(&self.form.host);
+                    if let Some(profile) = &self.active_profile {
+                        let connection = &profile.connection;
+                        ui.add(egui::Label::new(RichText::new(&profile.name).weak().small()).truncate())
+                            .on_hover_text(format!("{}@{}:{}", connection.user, connection.host, connection.port));
+                    }
                 });
             });
         });
@@ -410,7 +521,7 @@ impl App {
             }
             _ => {
                 let (title, detail, color) = match screen.status() {
-                    Status::AuthFailed(_) => ("Login failed", "Open Settings to update your credentials.", BAD),
+                    Status::AuthFailed(_) => ("Login failed", "Open Connections to update your credentials.", BAD),
                     Status::Disconnected(_) => ("Waiting for your Mac", "macbridge will reconnect automatically.", WARN),
                     _ => ("Connecting to your Mac", "Preparing the remote desktop…", ACCENT),
                 };
@@ -507,6 +618,28 @@ impl App {
             }
         }
         self.mods = now;
+    }
+}
+
+async fn poll_agent(agent: Arc<Agent>, bg: Arc<Mutex<Bg>>, ctx: egui::Context) {
+    loop {
+        match agent.status().await {
+            Ok(st) => {
+                let log = agent.log(200).await.unwrap_or_default();
+                let mut b = bg.lock().unwrap();
+                b.agent = st;
+                b.agent_checked = true;
+                b.agent_error.clear();
+                b.log = log;
+            }
+            Err(error) => {
+                let mut b = bg.lock().unwrap();
+                b.agent_checked = false;
+                b.agent_error = format!("{error:#}");
+            }
+        }
+        ctx.request_repaint();
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 

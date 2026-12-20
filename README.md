@@ -16,7 +16,7 @@ macbridge combines a Mac screen-sharing client, SSH access and a local [Model Co
 | Remote desktop | Connect over VNC or Apple Screen Sharing, automatically reconnect, and switch between fit-to-window and pixel-perfect 1:1 viewing. |
 | Agent control | Let Claude Code or another MCP client take screenshots, click, type, scroll and run SSH commands. |
 | Detached sessions | Start a Claude Code task on the Mac through SSH. It keeps running in `screen` when the viewer disconnects. |
-| Saved credentials | Store the Mac login and MCP token in Windows Credential Manager. |
+| Saved connections | Save named Mac profiles with their address, port and username. Keep passwords and the MCP token in Windows Credential Manager. |
 
 ## Getting started
 
@@ -36,9 +36,13 @@ cd macbridge
 .\scripts\install.ps1
 ```
 
-The installer builds the release executable, copies it to `~\macbridge\macbridge.exe` and creates a branded **macbridge** desktop shortcut. Start macbridge and enter the Mac's address, username and password when prompted. The next launch will reconnect using your saved login.
+The installer builds the release executable, copies it to `~\macbridge\macbridge.exe` and creates a branded **macbridge** desktop shortcut. Start macbridge and enter the Mac's address, username and password when prompted. Select **Save & connect** to create a named connection profile and connect to the Mac. The next launch will reconnect using your saved login.
 
 To rebuild and update an existing installation, run the installer again after pulling changes.
+
+### Saved connections
+
+Open **Connections** in the toolbar to select an existing profile or add a new one. Use **Save profile** to keep its name, IP address or hostname, port and username without starting a connection. Passwords are optional when saving a profile. Leave the password field empty when connecting with a previously saved password. Existing installations automatically include their last saved connection in the profile list.
 
 ### 3. Connect Claude Code
 

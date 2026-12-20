@@ -100,6 +100,7 @@ pub struct ServerInfo {
 
 const MAX_PIXELS: usize = 40_000_000;
 const MAX_ZLIB: usize = 64 << 20;
+const RAW_STRIPE_BYTES: usize = 256 * 1024;
 
 fn random(buf: &mut [u8]) {
     use rand::Rng;
@@ -198,8 +199,25 @@ pub struct Reader<R> {
     zlib: flate2::Decompress,
     zrle: flate2::Decompress,
     remaining_rects: Option<u16>,
+    raw_rect: Option<RawRect>,
+    zlib_rect: Option<ZlibRect>,
     update_stats: UpdateStats,
     update_started: Option<Instant>,
+}
+
+struct RawRect {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    next_row: u16,
+}
+
+struct ZlibRect {
+    rect: RawRect,
+    remaining: usize,
+    input: Vec<u8>,
+    pos: usize,
 }
 
 pub struct Writer<W> {
@@ -285,6 +303,8 @@ where
             zlib: flate2::Decompress::new(true),
             zrle: flate2::Decompress::new(true),
             remaining_rects: None,
+            raw_rect: None,
+            zlib_rect: None,
             update_stats: UpdateStats::default(),
             update_started: None,
         },
@@ -320,6 +340,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// Next framebuffer event. Not cancel-safe: run it in its own task.
     pub async fn next_event(&mut self) -> Result<Event> {
         loop {
+            if self.raw_rect.is_some() {
+                return self.read_raw_stripe().await;
+            }
+            if self.zlib_rect.is_some() {
+                return self.read_zlib_stripe().await;
+            }
             if let Some(remaining) = self.remaining_rects {
                 if remaining == 0 {
                     self.remaining_rects = None;
@@ -378,12 +404,11 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         self.update_stats.bytes += 12;
         let event = match enc {
             0 => {
-                let mut buf = vec![0u8; px * self.mode.raw_bytes()];
-                self.r.read_exact(&mut buf).await?;
-                self.update_stats.bytes += buf.len();
                 self.update_stats.encoding = Some("Raw");
                 if px > 0 {
-                    Some(Event::Update { x, y, w, h, rgba: self.mode.decode_raw(buf) })
+                    ensure!(u32::from(y) + u32::from(h) <= 65_536, "raw rectangle exceeds coordinate range");
+                    self.raw_rect = Some(RawRect { x, y, w, h, next_row: 0 });
+                    Some(self.read_raw_stripe().await?)
                 } else {
                     None
                 }
@@ -403,16 +428,19 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             6 => {
                 let len = self.r.read_u32().await? as usize;
                 ensure!(len <= MAX_ZLIB, "compressed screen block too large");
-                let mut z = vec![0u8; len];
-                self.r.read_exact(&mut z).await?;
-                self.update_stats.bytes += 4 + len;
+                self.update_stats.bytes += 4;
                 self.update_stats.encoding = Some("Zlib");
-                let expected = px * self.mode.raw_bytes();
-                let raw = inflate(&mut self.zlib, &z, expected)?;
-                ensure!(raw.len() == expected, "wrong Zlib rectangle size");
                 if px > 0 {
-                    Some(Event::Update { x, y, w, h, rgba: self.mode.decode_raw(raw) })
+                    ensure!(u32::from(y) + u32::from(h) <= 65_536, "Zlib rectangle exceeds coordinate range");
+                    self.zlib_rect = Some(ZlibRect {
+                        rect: RawRect { x, y, w, h, next_row: 0 }, remaining: len, input: Vec::new(), pos: 0,
+                    });
+                    Some(self.read_zlib_stripe().await?)
                 } else {
+                    let mut z = vec![0u8; len];
+                    self.r.read_exact(&mut z).await?;
+                    self.update_stats.bytes += len;
+                    inflate(&mut self.zlib, &z, 0)?;
                     None
                 }
             }
@@ -437,6 +465,85 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Ok(event)
     }
 
+    /// A large raw rectangle can arrive slowly. Display complete strips without waiting for all rows.
+    async fn read_raw_stripe(&mut self) -> Result<Event> {
+        let rect = self.raw_rect.as_mut().unwrap();
+        let row_bytes = rect.w as usize * self.mode.raw_bytes();
+        let rows = (RAW_STRIPE_BYTES / row_bytes).max(1).min((rect.h - rect.next_row) as usize) as u16;
+        let mut buf = vec![0; row_bytes * rows as usize];
+        self.r.read_exact(&mut buf).await?;
+        self.update_stats.bytes += buf.len();
+        let event = Event::Update {
+            x: rect.x, y: rect.y + rect.next_row, w: rect.w, h: rows, rgba: self.mode.decode_raw(buf),
+        };
+        rect.next_row += rows;
+        if rect.next_row == rect.h {
+            self.raw_rect = None;
+        }
+        Ok(event)
+    }
+
+    async fn read_zlib_chunk(&mut self, pending: &mut ZlibRect) -> Result<()> {
+        pending.input.drain(..pending.pos);
+        pending.pos = 0;
+        let start = pending.input.len();
+        let chunk = pending.remaining.min(32 * 1024);
+        pending.input.resize(start + chunk, 0);
+        let n = self.r.read(&mut pending.input[start..]).await?;
+        ensure!(n > 0, "truncated Zlib rectangle");
+        pending.input.truncate(start + n);
+        pending.remaining -= n;
+        self.update_stats.bytes += n;
+        Ok(())
+    }
+
+    /// Decode Zlib as it arrives, preserving the compression state between strips and rectangles.
+    async fn read_zlib_stripe(&mut self) -> Result<Event> {
+        let mut pending = self.zlib_rect.take().unwrap();
+        let row_bytes = pending.rect.w as usize * self.mode.raw_bytes();
+        let rows = (RAW_STRIPE_BYTES / row_bytes).max(1).min((pending.rect.h - pending.rect.next_row) as usize) as u16;
+        let done = pending.rect.next_row + rows == pending.rect.h;
+        let mut buf = vec![0; row_bytes * rows as usize];
+        let mut produced = 0;
+        loop {
+            if produced == buf.len() && !done {
+                break;
+            }
+            let draining = produced == buf.len();
+            let mut trailer = [0; 1];
+            let output = if draining { &mut trailer[..] } else { &mut buf[produced..] };
+            let (bi, bo) = (self.zlib.total_in(), self.zlib.total_out());
+            let status = self.zlib.decompress(&pending.input[pending.pos..], output, flate2::FlushDecompress::Sync)?;
+            let consumed = (self.zlib.total_in() - bi) as usize;
+            let written = (self.zlib.total_out() - bo) as usize;
+            pending.pos += consumed;
+            ensure!(!draining || written == 0, "wrong Zlib rectangle size");
+            produced += written;
+
+            if status == flate2::Status::StreamEnd {
+                ensure!(done && produced == buf.len() && pending.remaining == 0 && pending.pos == pending.input.len(), "wrong Zlib rectangle size");
+                self.zlib.reset(true);
+                break;
+            }
+            if consumed == 0 && written == 0 {
+                if pending.remaining > 0 {
+                    self.read_zlib_chunk(&mut pending).await?;
+                    continue;
+                }
+                ensure!(draining && pending.pos == pending.input.len(), "truncated Zlib rectangle");
+                break;
+            }
+        }
+        let event = Event::Update {
+            x: pending.rect.x, y: pending.rect.y + pending.rect.next_row,
+            w: pending.rect.w, h: rows, rgba: self.mode.decode_raw(buf),
+        };
+        if !done {
+            pending.rect.next_row += rows;
+            self.zlib_rect = Some(pending);
+        }
+        Ok(event)
+    }
 
 }
 
@@ -683,6 +790,59 @@ mod tests {
         next_tx.send(()).unwrap();
         assert_eq!(r.next_event().await.unwrap(), Event::Update { x: 1, y: 0, w: 1, h: 1, rgba: vec![60, 50, 40, 255] });
         assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
+        assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_raw_rectangles_are_displayable_while_remaining_rows_are_in_flight() {
+        let (c, mut srv) = duplex(1 << 20);
+        let (next_tx, next_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            none_server(&mut srv, 2048, 64).await;
+            let mut first = vec![0, 0, 0, 1];
+            first.extend(rect_hdr(0, 0, 2048, 64, 0));
+            first.extend([0, 0, 255, 0].repeat(2048 * 32));
+            srv.write_all(&first).await.unwrap();
+            next_rx.await.unwrap();
+            srv.write_all(&[255, 0, 0, 0].repeat(2048 * 32)).await.unwrap();
+            srv
+        });
+        let (mut r, _w, _) = connect(c, &auth(), StreamMode::FullColor).await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), r.next_event()).await.unwrap().unwrap();
+        assert_eq!(first, Event::Update { x: 0, y: 0, w: 2048, h: 32, rgba: [255, 0, 0, 255].repeat(2048 * 32) });
+        next_tx.send(()).unwrap();
+        assert_eq!(r.next_event().await.unwrap(), Event::Update { x: 0, y: 32, w: 2048, h: 32, rgba: [0, 0, 255, 255].repeat(2048 * 32) });
+        assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_zlib_rectangles_can_display_strips_before_the_compressed_block_finishes() {
+        let (c, mut srv) = duplex(1 << 20);
+        let (next_tx, next_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            none_server(&mut srv, 2048, 64).await;
+            let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            zlib.write_all(&[0, 0, 255, 0].repeat(2048 * 32)).unwrap();
+            zlib.flush().unwrap();
+            let first_len = zlib.get_ref().len();
+            zlib.write_all(&[255, 0, 0, 0].repeat(2048 * 32)).unwrap();
+            zlib.flush().unwrap();
+            let mut first = vec![0, 0, 0, 1];
+            first.extend(rect_hdr(0, 0, 2048, 64, 6));
+            first.extend((zlib.get_ref().len() as u32).to_be_bytes());
+            first.extend(&zlib.get_ref()[..first_len]);
+            srv.write_all(&first).await.unwrap();
+            next_rx.await.unwrap();
+            srv.write_all(&zlib.get_ref()[first_len..]).await.unwrap();
+            srv
+        });
+        let (mut r, _w, _) = connect(c, &auth(), StreamMode::FullColor).await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), r.next_event()).await.unwrap().unwrap();
+        assert_eq!(first, Event::Update { x: 0, y: 0, w: 2048, h: 32, rgba: [255, 0, 0, 255].repeat(2048 * 32) });
+        next_tx.send(()).unwrap();
+        assert_eq!(r.next_event().await.unwrap(), Event::Update { x: 0, y: 32, w: 2048, h: 32, rgba: [0, 0, 255, 255].repeat(2048 * 32) });
         assert!(matches!(r.next_event().await.unwrap(), Event::UpdateComplete(_)));
         server.await.unwrap();
     }

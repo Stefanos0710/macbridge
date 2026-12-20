@@ -6,15 +6,21 @@ use crate::rfb::Auth;
 use crate::scale::{self, Mode};
 use crate::session::{Config, Handle, Status};
 use crate::ssh::Ssh;
-use crate::{creds, keys, mcp};
+use crate::{brand, creds, keys, mcp};
 use eframe::egui::{self, Color32, Key, PointerButton, RichText, Sense, TextureHandle, TextureOptions};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const ACCENT: Color32 = Color32::from_rgb(110, 150, 255);
-const OK: Color32 = Color32::from_rgb(80, 200, 120);
-const WARN: Color32 = Color32::from_rgb(240, 180, 60);
-const BAD: Color32 = Color32::from_rgb(235, 90, 90);
+const ACCENT: Color32 = Color32::from_rgb(91, 225, 198);
+const BASE: Color32 = Color32::from_rgb(12, 19, 25);
+const PANEL: Color32 = Color32::from_rgb(17, 26, 34);
+const SURFACE: Color32 = Color32::from_rgb(23, 35, 44);
+const BORDER: Color32 = Color32::from_rgb(49, 73, 84);
+const TEXT: Color32 = Color32::from_rgb(225, 241, 238);
+const MUTED: Color32 = Color32::from_rgb(151, 174, 182);
+const OK: Color32 = ACCENT;
+const WARN: Color32 = Color32::from_rgb(245, 196, 103);
+const BAD: Color32 = Color32::from_rgb(248, 136, 136);
 
 struct Live {
     screen: Handle,
@@ -35,6 +41,8 @@ struct Form {
 #[derive(Default)]
 struct Bg {
     agent: AgentStatus,
+    agent_checked: bool,
+    agent_error: String,
     log: String,
     note: String,
     mcp_error: String,
@@ -47,6 +55,8 @@ pub struct App {
     bg: Arc<Mutex<Bg>>,
     token: String,
     mcp_cmd: String,
+    logo: TextureHandle,
+    command_copied: bool,
     tex: Option<TextureHandle>,
     tex_size: (usize, usize),
     mode: Mode,
@@ -70,6 +80,8 @@ impl App {
             live: None,
             bg: Arc::new(Mutex::new(Bg::default())),
             mcp_cmd: mcp::client_command(mcp::DEFAULT_PORT, &token),
+            logo: brand::texture(&cc.egui_ctx),
+            command_copied: false,
             token,
             tex: None,
             tex_size: (0, 0),
@@ -83,6 +95,9 @@ impl App {
             scroll_acc: 0.0,
         };
         if let Some(cfg) = creds::load() {
+            app.form.host = cfg.host.clone();
+            app.form.port = cfg.port.to_string();
+            app.form.user = cfg.auth.user.clone();
             app.start(cfg, &cc.egui_ctx);
         }
         app
@@ -108,13 +123,22 @@ impl App {
         let (a, bg, ctx) = (agent.clone(), self.bg.clone(), ctx.clone());
         self.rt.spawn(async move {
             loop {
-                if let Ok(st) = a.status().await {
-                    let log = a.log(200).await.unwrap_or_default();
-                    let mut b = bg.lock().unwrap();
-                    b.agent = st;
-                    b.log = log;
-                    ctx.request_repaint();
+                match a.status().await {
+                    Ok(st) => {
+                        let log = a.log(200).await.unwrap_or_default();
+                        let mut b = bg.lock().unwrap();
+                        b.agent = st;
+                        b.agent_checked = true;
+                        b.agent_error.clear();
+                        b.log = log;
+                    }
+                    Err(error) => {
+                        let mut b = bg.lock().unwrap();
+                        b.agent_checked = false;
+                        b.agent_error = format!("{error:#}");
+                    }
                 }
+                ctx.request_repaint();
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         });
@@ -155,147 +179,203 @@ impl App {
 
     fn connect_form(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.18).max(20.0));
-            ui.set_max_width(360.0);
-            ui.label(RichText::new("macbridge").size(30.0).strong().color(ACCENT));
-            ui.label(RichText::new("Connect to your Mac once. After that it reconnects by itself.").weak());
-            ui.add_space(18.0);
-            egui::Grid::new("form").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                ui.label("Host");
-                ui.add(egui::TextEdit::singleline(&mut self.form.host).hint_text("100.x.y.z or name").desired_width(220.0));
-                ui.end_row();
-                ui.label("VNC port");
-                ui.add(egui::TextEdit::singleline(&mut self.form.port).desired_width(80.0));
-                ui.end_row();
-                ui.label("User");
-                ui.add(egui::TextEdit::singleline(&mut self.form.user).desired_width(220.0));
-                ui.end_row();
-                ui.label("Password");
-                let r = ui.add(egui::TextEdit::singleline(&mut self.form.pass).password(true).desired_width(220.0));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    self.submit_form(&ctx);
-                }
-                ui.end_row();
+        let top_pad = ((ui.available_height() - 560.0) * 0.4).max(20.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(top_pad);
+                ui.image((self.logo.id(), egui::vec2(64.0, 64.0)));
+                ui.label(RichText::new("macbridge").size(28.0).strong());
+                ui.add_space(20.0);
+                ui.set_max_width(440.0);
+                card().show(ui, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label(RichText::new(if self.live.is_some() { "Connection settings" } else { "Connect to your Mac" }).size(20.0).strong());
+                    ui.label(RichText::new("Use your Mac's network address and login credentials.").weak());
+                    ui.add_space(10.0);
+                    let mut submit = false;
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label("Mac address");
+                        ui.add(egui::TextEdit::singleline(&mut self.form.host).hint_text("100.x.y.z or hostname").desired_width(f32::INFINITY));
+                        ui.label("Screen Sharing port");
+                        ui.add(egui::TextEdit::singleline(&mut self.form.port).desired_width(f32::INFINITY));
+                        ui.label("Mac username");
+                        ui.add(egui::TextEdit::singleline(&mut self.form.user).hint_text("Username").desired_width(f32::INFINITY));
+                        ui.label("Password");
+                        let response = ui.add(egui::TextEdit::singleline(&mut self.form.pass).password(true).desired_width(f32::INFINITY));
+                        submit = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.add_space(8.0);
+                        if ui.add_sized([ui.available_width(), 38.0], primary_button("Connect")).clicked() {
+                            submit = true;
+                        }
+                        if !self.form.error.is_empty() {
+                            ui.colored_label(BAD, &self.form.error);
+                        }
+                        ui.label(RichText::new("Saved to Windows Credential Manager. Reconnects on launch.").weak().small());
+                    });
+                    if submit {
+                        self.submit_form(&ctx);
+                    }
+                    if self.live.is_some() && ui.button("Cancel").clicked() {
+                        self.changing_login = false;
+                    }
+                });
+                ui.add_space(20.0);
             });
-            ui.add_space(14.0);
-            if ui.add_sized([220.0, 34.0], egui::Button::new(RichText::new("Connect").strong()).fill(ACCENT.gamma_multiply(0.55))).clicked() {
-                self.submit_form(&ctx);
-            }
-            if !self.form.error.is_empty() {
-                ui.add_space(8.0);
-                ui.colored_label(BAD, &self.form.error);
-            }
-            if self.live.is_some() {
-                if ui.link("cancel").clicked() {
-                    self.changing_login = false;
-                }
-            }
         });
     }
 
-    fn status_chip(ui: &mut egui::Ui, st: &Status) {
-        let (color, text) = match st {
-            Status::Connected { w, h, .. } => (OK, format!("Connected  {w}×{h}")),
-            Status::Connecting => (WARN, "Connecting…".into()),
-            Status::Disconnected(m) => (WARN, format!("Reconnecting: {m}")),
-            Status::AuthFailed(_) => (BAD, "Login failed".into()),
-        };
-        ui.label(RichText::new("●").color(color));
-        ui.label(RichText::new(text).color(color));
+    fn status_chip(ui: &mut egui::Ui, color: Color32, text: &str) -> egui::Response {
+        egui::Frame::new().fill(color.gamma_multiply(0.13)).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, color);
+                ui.label(RichText::new(text).color(color).size(12.0).strong());
+            });
+        }).response
+    }
+
+    fn connection_status(ui: &mut egui::Ui, st: &Status) {
+        match st {
+            Status::Connected { w, h, .. } => {
+                Self::status_chip(ui, OK, "Connected");
+                ui.label(RichText::new(format!("{w} × {h}")).monospace().weak().small());
+            }
+            Status::Connecting => { Self::status_chip(ui, WARN, "Connecting"); }
+            Status::Disconnected(message) => {
+                Self::status_chip(ui, WARN, "Reconnecting").on_hover_text(message);
+            }
+            Status::AuthFailed(message) => {
+                Self::status_chip(ui, BAD, "Login failed").on_hover_text(message);
+            }
+        }
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("macbridge").strong().color(ACCENT));
+        ui.horizontal_wrapped(|ui| {
+            ui.image((self.logo.id(), egui::vec2(30.0, 30.0)));
+            ui.label(RichText::new("macbridge").size(19.0).strong());
             ui.separator();
-            if let Some(l) = &self.live {
-                let st = l.screen.status();
-                Self::status_chip(ui, &st);
+            if let Some(live) = &self.live {
+                Self::connection_status(ui, &live.screen.status());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(6.0);
-                ui.toggle_value(&mut self.side, "Agent & MCP");
-                if ui.button("Login").clicked() {
+                if ui.button("Settings").on_hover_text("Change your Mac connection").clicked() {
                     self.changing_login = true;
                 }
-                ui.selectable_value(&mut self.mode, Mode::Actual, "1:1");
-                ui.selectable_value(&mut self.mode, Mode::Fit, "Fit");
+                ui.toggle_value(&mut self.side, "Agent & MCP");
             });
         });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let Some(live) = &self.live else { return };
-        let (screen, agent) = (live.screen.clone(), live.agent.clone());
-        let (mcp_error, st, log, note) = {
+        let agent = live.agent.clone();
+        let (mcp_error, st, checked, agent_error, log, note) = {
             let b = self.bg.lock().unwrap();
-            (b.mcp_error.clone(), b.agent.clone(), b.log.clone(), b.note.clone())
+            (b.mcp_error.clone(), b.agent.clone(), b.agent_checked, b.agent_error.clone(), b.log.clone(), b.note.clone())
         };
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("MCP server").strong());
-            ui.label(RichText::new(format!("http://127.0.0.1:{}/mcp", mcp::DEFAULT_PORT)).monospace().weak());
-            if !mcp_error.is_empty() {
-                ui.colored_label(BAD, mcp_error);
-            }
-            ui.label(RichText::new("Tools: screenshot, click, drag, type_text, key, scroll, ssh_exec").weak().small());
-            if ui.button("Copy command for Claude Code").clicked() {
-                ui.ctx().copy_text(self.mcp_cmd.clone());
-            }
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.label(RichText::new("Agent & MCP").size(21.0).strong());
+            ui.label(RichText::new("Control the Mac with your coding agent.").weak());
+            ui.add_space(8.0);
+            card().show(ui, |ui| {
+                ui.label(RichText::new("Local MCP server").size(16.0).strong());
+                ui.label(RichText::new("Connect an agent on this Windows PC.").weak().small());
+                ui.add_space(4.0);
+                egui::Frame::new().fill(BASE).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                    ui.label(RichText::new(format!("127.0.0.1:{}/mcp", mcp::DEFAULT_PORT)).monospace().size(12.0));
+                });
+                if !mcp_error.is_empty() {
+                    ui.colored_label(BAD, &mcp_error);
+                }
+                ui.label(RichText::new("Screen, mouse, keyboard and SSH tools").weak().small());
+                if ui.add_sized([ui.available_width(), 32.0], egui::Button::new(if self.command_copied { "Copied to clipboard" } else { "Copy Claude Code command" })).clicked() {
+                    ui.ctx().copy_text(self.mcp_cmd.clone());
+                    self.command_copied = true;
+                }
+            });
+            ui.add_space(8.0);
+            card().show(ui, |ui| {
+                ui.label(RichText::new("Run on the Mac").size(16.0).strong());
+                ui.label(RichText::new("Start a detached Claude Code session over SSH.").weak().small());
+                ui.horizontal_wrapped(|ui| {
+                    if checked {
+                        let (color, text) = if st.running { (OK, "Running") } else if st.claude_found { (MUTED, "Ready") } else { (WARN, "Setup required") };
+                        Self::status_chip(ui, color, text);
+                    } else if agent_error.is_empty() {
+                        Self::status_chip(ui, MUTED, "Checking SSH");
+                    } else {
+                        Self::status_chip(ui, WARN, "SSH unavailable").on_hover_text(&agent_error);
+                    }
+                });
+                if checked && !st.claude_found {
+                    ui.label(RichText::new("Install Claude Code on the Mac and sign in to enable agent sessions.").color(WARN).small());
+                    if ui.button("Copy install command").clicked() {
+                        ui.ctx().copy_text("curl -fsSL https://claude.ai/install.sh | bash".to_owned());
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label("Task");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.prompt)
+                        .hint_text("Describe what Claude should do…")
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.checkbox(&mut self.skip_perms, "Skip permission prompts")
+                    .on_hover_text("Runs `claude -p --dangerously-skip-permissions`. Only for a dedicated Mac; without it an unattended run stalls on the first tool use.");
+                ui.horizontal(|ui| {
+                    let can = checked && st.claude_found && !st.running && !self.prompt.trim().is_empty();
+                    if ui.add_enabled(can, primary_button("Start on Mac")).clicked() {
+                        let (a, p, skip, bg, ctx) = (agent.clone(), self.prompt.clone(), self.skip_perms, self.bg.clone(), ui.ctx().clone());
+                        self.rt.spawn(async move {
+                            let msg = match a.start(&p, skip).await {
+                                Ok(()) => "started".to_string(),
+                                Err(e) => format!("{e:#}"),
+                            };
+                            bg.lock().unwrap().note = msg;
+                            ctx.request_repaint();
+                        });
+                    }
+                    if ui.add_enabled(st.running, egui::Button::new("Stop")).clicked() {
+                        let (a, bg, ctx) = (agent.clone(), self.bg.clone(), ui.ctx().clone());
+                        self.rt.spawn(async move {
+                            let msg = a.stop().await.map(|_| "stopped".to_string()).unwrap_or_else(|e| format!("{e:#}"));
+                            bg.lock().unwrap().note = msg;
+                            ctx.request_repaint();
+                        });
+                    }
+                });
+                if !note.is_empty() {
+                    ui.label(RichText::new(note).small().weak());
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Session log").strong());
+                if !log.is_empty() && ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(log.clone());
+                }
+            });
+            egui::Frame::new().fill(BASE).corner_radius(8).stroke(egui::Stroke::new(1.0, BORDER)).inner_margin(10).show(ui, |ui| {
+                ui.set_min_height(100.0);
+                egui::ScrollArea::vertical().id_salt("log").max_height(200.0).stick_to_bottom(true).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(if log.is_empty() { "No session output yet." } else { &log }).monospace().size(12.0).color(if log.is_empty() { MUTED } else { TEXT })).wrap());
+                });
+            });
+        });
+    }
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Agent on the Mac").strong());
-                let (c, t) = if st.running { (OK, "running") } else { (Color32::GRAY, "idle") };
-                ui.label(RichText::new(format!("● {t}")).color(c));
+    fn viewer_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut self.mode, Mode::Actual, "1:1").on_hover_text("One remote pixel per physical display pixel");
+                ui.selectable_value(&mut self.mode, Mode::Fit, "Fit").on_hover_text("Fit the whole Mac screen into this window");
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new("Remote desktop").strong()).truncate());
+                    ui.add(egui::Label::new(RichText::new(&self.form.host).weak().small()).truncate()).on_hover_text(&self.form.host);
+                });
             });
-            if !st.claude_found {
-                ui.colored_label(WARN, "Claude Code is not installed on the Mac yet.");
-                ui.label(RichText::new("In the Mac's Terminal: curl -fsSL https://claude.ai/install.sh | bash, then run `claude` once to sign in.").weak().small());
-            }
-            ui.add(
-                egui::TextEdit::multiline(&mut self.prompt)
-                    .hint_text("Task for a long-running agent on the Mac…")
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.checkbox(&mut self.skip_perms, "Skip permission prompts")
-                .on_hover_text("Runs `claude -p --dangerously-skip-permissions`. Only for a dedicated Mac; without it an unattended run stalls on the first tool use.");
-            ui.horizontal(|ui| {
-                let can = !st.running && !self.prompt.trim().is_empty();
-                if ui.add_enabled(can, egui::Button::new("Start on Mac").fill(ACCENT.gamma_multiply(0.5))).clicked() {
-                    let (a, p, skip, bg, ctx) = (agent.clone(), self.prompt.clone(), self.skip_perms, self.bg.clone(), ui.ctx().clone());
-                    self.rt.spawn(async move {
-                        let msg = match a.start(&p, skip).await {
-                            Ok(()) => "started".to_string(),
-                            Err(e) => format!("{e:#}"),
-                        };
-                        bg.lock().unwrap().note = msg;
-                        ctx.request_repaint();
-                    });
-                }
-                if ui.add_enabled(st.running, egui::Button::new("Stop")).clicked() {
-                    let (a, bg, ctx) = (agent.clone(), self.bg.clone(), ui.ctx().clone());
-                    self.rt.spawn(async move {
-                        let msg = a.stop().await.map(|_| "stopped".to_string()).unwrap_or_else(|e| format!("{e:#}"));
-                        bg.lock().unwrap().note = msg;
-                        ctx.request_repaint();
-                    });
-                }
-            });
-            if !note.is_empty() {
-                ui.label(RichText::new(note).small().weak());
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new("Log").weak().small());
-            egui::ScrollArea::vertical().id_salt("log").max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(if log.is_empty() { "(no output yet)" } else { &log }).monospace().size(11.0)).wrap());
-            });
-            let _ = screen;
         });
     }
 
@@ -318,7 +398,7 @@ impl App {
         }
 
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(8, 9, 12));
+        ui.painter().rect_filled(rect, 6.0, Color32::from_rgb(6, 12, 16));
         let fb = screen.size();
         let ppp = ui.ctx().pixels_per_point();
         let r = scale::layout((rect.width(), rect.height()), fb, self.mode, ppp);
@@ -329,12 +409,16 @@ impl App {
                 clipped.image(t.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             }
             _ => {
-                let msg = match screen.status() {
-                    Status::AuthFailed(m) => format!("Login failed. {m}\nUse “Login” to enter the password again."),
-                    Status::Disconnected(m) => format!("Mac not reachable, retrying…\n{m}"),
-                    _ => "Connecting…".to_string(),
+                let (title, detail, color) = match screen.status() {
+                    Status::AuthFailed(_) => ("Login failed", "Open Settings to update your credentials.", BAD),
+                    Status::Disconnected(_) => ("Waiting for your Mac", "macbridge will reconnect automatically.", WARN),
+                    _ => ("Connecting to your Mac", "Preparing the remote desktop…", ACCENT),
                 };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(16.0), Color32::GRAY);
+                let logo_rect = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 52.0), egui::vec2(60.0, 60.0));
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.image(self.logo.id(), logo_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(19.0), color);
+                painter.text(rect.center() + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, detail, egui::FontId::proportional(13.0), MUTED);
             }
         }
 
@@ -485,35 +569,66 @@ fn letter_sym(k: Key) -> Option<u32> {
     }
 }
 
+fn card() -> egui::Frame {
+    egui::Frame::new().fill(SURFACE).stroke(egui::Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(14)
+}
+
+fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).strong().color(BASE)).fill(ACCENT)
+}
+
 fn style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(15, 17, 22);
-    v.window_fill = Color32::from_rgb(20, 23, 30);
-    v.extreme_bg_color = Color32::from_rgb(10, 12, 16);
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+    v.panel_fill = PANEL;
+    v.window_fill = SURFACE;
+    v.extreme_bg_color = BASE;
+    v.faint_bg_color = SURFACE;
+    v.override_text_color = Some(TEXT);
+    v.weak_text_color = Some(MUTED);
+    v.selection.bg_fill = Color32::from_rgb(36, 80, 77);
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
     v.hyperlink_color = ACCENT;
-    let r = egui::CornerRadius::same(7);
+    let r = egui::CornerRadius::same(8);
     v.widgets.noninteractive.corner_radius = r;
     v.widgets.inactive.corner_radius = r;
     v.widgets.hovered.corner_radius = r;
     v.widgets.active.corner_radius = r;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+    v.widgets.inactive.weak_bg_fill = SURFACE;
+    v.widgets.inactive.bg_fill = SURFACE;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(37, 58, 68);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(37, 58, 68);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(38, 74, 73);
+    v.widgets.active.bg_fill = Color32::from_rgb(38, 74, 73);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8.0, 7.0);
-        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 28.0;
+        s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+        s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     });
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.live.is_none() || self.changing_login {
-            egui::CentralPanel::default().show(ui, |ui| self.connect_form(ui));
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(BASE).inner_margin(16)).show(ui, |ui| self.connect_form(ui));
             return;
         }
-        egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("bar").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(14, 8))).show(ui, |ui| self.top_bar(ui));
         if self.side {
-            egui::Panel::right("side").default_size(320.0).show(ui, |ui| self.side_panel(ui));
+            let max_sidebar = (ui.available_width() - 280.0).clamp(280.0, 440.0);
+            egui::Panel::right("side").default_size(338.0).size_range(280.0..=max_sidebar).frame(egui::Frame::new().fill(PANEL).inner_margin(14)).show(ui, |ui| self.side_panel(ui));
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.screen_view(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BASE).inner_margin(10)).show(ui, |ui| {
+            self.viewer_toolbar(ui);
+            ui.add_space(4.0);
+            self.screen_view(ui);
+        });
     }
 }

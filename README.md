@@ -1,61 +1,94 @@
-# macbridge
+<div align="center">
+  <img src="assets/logo.png" width="112" alt="macbridge logo" />
+  <h1>macbridge</h1>
+  <p>Remote desktop and agent tools for your Mac, from Windows.</p>
+  <a href="https://github.com/Stefanos0710/macbridge/actions/workflows/windows.yml"><img src="https://github.com/Stefanos0710/macbridge/actions/workflows/windows.yml/badge.svg" alt="Windows build and tests" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows-1473e6" alt="Windows" />
+  <img src="https://img.shields.io/badge/built%20with-Rust-dea584" alt="Rust" />
+</div>
 
-One Windows app for a remote Mac (reached over Tailscale):
+## Overview
 
-- **Viewer**: VNC client with correct DPI scaling (Fit / 1:1), auto-reconnect, Apple Screen Sharing login (user + password).
-- **MCP server** for agents (Claude Code etc.): `screenshot`, `click`, `double_click`, `drag`, `scroll`, `type_text`, `key` over VNC, and `ssh_exec` for plain terminal access without images.
-- **Agent mode**: start a long-running Claude Code on the Mac (detached in `screen`, survives disconnects) and watch its log.
+macbridge combines a Mac screen-sharing client, SSH access and a local [Model Context Protocol](https://modelcontextprotocol.io/) server in one Windows application. Use your Mac interactively and let a coding agent work on the same desktop while you watch.
 
-The agent sees exactly the screen you see, so you can watch it work.
+| Feature | What it does |
+| --- | --- |
+| Remote desktop | Connect over VNC or Apple Screen Sharing, automatically reconnect, and switch between fit-to-window and pixel-perfect 1:1 viewing. |
+| Agent control | Let Claude Code or another MCP client take screenshots, click, type, scroll and run SSH commands. |
+| Detached sessions | Start a Claude Code task on the Mac through SSH. It keeps running in `screen` when the viewer disconnects. |
+| Saved credentials | Store the Mac login and MCP token in Windows Credential Manager. |
 
-## Build
+## Getting started
 
-Needs Rust and the MSVC C++ build tools.
+### 1. Prepare the Mac
+
+In **System Settings → General → Sharing**, enable **Screen Sharing** and **Remote Login** for the account you want to use. Ensure the Windows PC can reach the Mac over a private network such as Tailscale.
+
+For detached agent sessions, install Claude Code on the Mac and run `claude` once to sign in.
+
+### 2. Install on Windows
+
+Build prerequisites are [Rust](https://www.rust-lang.org/tools/install) and the MSVC C++ build tools.
 
 ```powershell
-cargo build --release   # target\release\macbridge.exe
+git clone https://github.com/Stefanos0710/macbridge.git
+cd macbridge
+.\scripts\install.ps1
 ```
 
-## Install
+The installer builds the release executable, copies it to `~\macbridge\macbridge.exe` and creates a branded **macbridge** desktop shortcut. Start macbridge and enter the Mac's address, username and password when prompted. The next launch will reconnect using your saved login.
 
-```powershell
-.\scripts\install.ps1   # release build -> ~\macbridge\macbridge.exe + desktop shortcut
-```
+To rebuild and update an existing installation, run the installer again after pulling changes.
 
-Double-click the shortcut to open it any time. Run it again after pulling changes.
+### 3. Connect Claude Code
 
-The release exe has no console. CLI commands still print in a terminal, but PowerShell does not wait for them, so use `Start-Process -Wait` or pipe the output, e.g. `macbridge exec "uname -a" | Out-Host`.
-
-## Use
-
-```powershell
-macbridge setup --host 100.x.y.z --user <mac user>   # once; password goes to Windows Credential Manager
-macbridge                                            # GUI; reconnects automatically afterwards
-```
-
-(Or just start `macbridge` and fill in the form on first run.)
-
-Give an agent access (the GUI has a "Copy command" button; the token is stable across restarts):
+Open the **Agent & MCP** panel and select **Copy Claude Code command**. Run the copied command in your Windows terminal to register macbridge with the local Claude Code client:
 
 ```powershell
 claude mcp add --transport http macbridge http://127.0.0.1:7433/mcp --header "Authorization: Bearer <token>"
 ```
 
-The MCP endpoint listens on `127.0.0.1` only and needs the bearer token.
+The GUI and MCP server share the same remote desktop session. The endpoint is bound to `127.0.0.1`, requires its bearer token and stays available while macbridge runs.
 
-Other commands: `macbridge serve` (MCP without GUI), `macbridge exec "<cmd>"`, `macbridge probe --out shot.png`.
+## MCP tools
 
-## Mac prerequisites
+| Tool | Purpose |
+| --- | --- |
+| `screenshot` | Capture the latest Mac screen. |
+| `click`, `double_click`, `drag` | Interact with the desktop using screenshot coordinates. |
+| `scroll`, `type_text`, `key` | Send scrolling, text and keyboard input. |
+| `ssh_exec` | Run terminal commands on the Mac and retrieve their output. |
 
-- System Settings > General > Sharing: **Screen Sharing** and **Remote Login** on.
-- For agent mode: Claude Code installed and signed in on the Mac (`curl -fsSL https://claude.ai/install.sh | bash`, then `claude` once). `screen` is preinstalled on macOS.
-- For iOS simulator work: full Xcode selected (`xcode-select -s /Applications/Xcode.app`).
+Screenshot width defaults to a maximum of 1280 pixels. Click coordinates refer to the latest screenshot, and the viewer handles Windows DPI scaling.
 
-## Notes
+## Command line
 
-- Screenshots are max 1280 px wide; click coordinates refer to the latest screenshot.
-- Ctrl on Windows is Cmd on the Mac, Alt is Option. Pasting types the Windows clipboard text; the clipboards are not synced.
-- SSH accepts any host key (Tailscale-only setup).
-- "Skip permission prompts" in agent mode runs `claude -p --dangerously-skip-permissions`; use it on a dedicated Mac.
+The application also supports headless workflows and connection diagnostics.
 
-Design and plan: `docs/superpowers/`.
+```powershell
+macbridge setup --host 100.x.y.z --user <mac-user>
+macbridge probe --out shot.png
+macbridge exec "uname -a"
+macbridge serve
+macbridge agent status
+```
+
+The release executable uses the Windows GUI subsystem. To wait for a CLI operation or see its output, use `Start-Process -Wait` or pipe the command to `Out-Host`.
+
+## Keyboard and session behavior
+
+- Windows Ctrl maps to Mac Cmd and Alt maps to Option. Pasting types the Windows clipboard text into the remote desktop.
+- Detached sessions use the macOS `screen` utility, with their logs stored under `~/.macbridge` on the Mac.
+- SSH currently accepts any host key. Use a private, trusted network.
+- The **Skip permission prompts** option in agent mode runs `claude -p --dangerously-skip-permissions`. Enable it only when appropriate for a dedicated Mac.
+
+## Development
+
+```powershell
+cargo test --locked
+cargo build --release --locked
+```
+
+The release executable is available at `target\release\macbridge.exe`. The Rust application uses egui for the interface, an RFB client for the shared screen, SSH for terminal access, and an HTTP MCP endpoint for agent tools.
+
+Design and implementation notes are in [`docs/superpowers/`](docs/superpowers/).

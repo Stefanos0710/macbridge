@@ -3,3 +3,4 @@
 *.secret
 *.png
 !docs/**/*.png
+!assets/logo.png

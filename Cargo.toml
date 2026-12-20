@@ -2,6 +2,10 @@
 name = "macbridge"
 version = "0.1.0"
 edition = "2024"
+description = "Remote Mac desktop, SSH and MCP tools for Windows"
+repository = "https://github.com/Stefanos0710/macbridge"
+readme = "README.md"
+keywords = ["vnc", "ssh", "macos", "mcp", "remote-desktop"]
 
 [dependencies]
 aes = "0.9.4"

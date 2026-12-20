@@ -29,7 +29,7 @@ pub enum Status {
     AuthFailed(String),
 }
 
-/// Changed region since the last `take_patch`.
+/// Changed region since the last `take_patches`.
 pub struct Patch {
     pub fb_size: (usize, usize),
     pub x: usize,
@@ -43,13 +43,13 @@ pub struct Frame {
     w: usize,
     h: usize,
     px: Vec<u8>,
-    dirty: Option<[usize; 4]>,
+    dirty: Vec<[usize; 4]>,
     full: bool,
 }
 
 impl Frame {
     fn new(w: usize, h: usize) -> Self {
-        Frame { w, h, px: vec![0; w * h * 4], dirty: None, full: true }
+        Frame { w, h, px: vec![0; w * h * 4], dirty: Vec::new(), full: true }
     }
 
     fn resize(&mut self, w: usize, h: usize) {
@@ -57,10 +57,30 @@ impl Frame {
     }
 
     fn mark(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
-        self.dirty = Some(match self.dirty {
-            None => [x0, y0, x1, y1],
-            Some([a, b, c, d]) => [a.min(x0), b.min(y0), c.max(x1), d.max(y1)],
-        });
+        if self.full || x0 == x1 || y0 == y1 {
+            return;
+        }
+        // Keep distant cursor/text changes separate instead of uploading the screen between them.
+        let mut region = [x0, y0, x1, y1];
+        let mut i = 0;
+        while i < self.dirty.len() {
+            let [a, b, c, d] = self.dirty[i];
+            if region[0] <= c && region[2] >= a && region[1] <= d && region[3] >= b {
+                region = [region[0].min(a), region[1].min(b), region[2].max(c), region[3].max(d)];
+                self.dirty.swap_remove(i);
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        self.dirty.push(region);
+        // Bound the number of GPU uploads when a complex frame has many unrelated regions.
+        if self.dirty.len() > 16 {
+            let merged = self.dirty.drain(..).reduce(|[a, b, c, d], [x, y, w, h]| {
+                [a.min(x), b.min(y), c.max(w), d.max(h)]
+            }).unwrap();
+            self.dirty.push(merged);
+        }
     }
 
     fn blit(&mut self, x: usize, y: usize, w: usize, h: usize, src: &[u8]) {
@@ -100,21 +120,19 @@ impl Frame {
         o
     }
 
-    fn take_patch(&mut self) -> Option<Patch> {
+    fn take_patches(&mut self) -> Vec<Patch> {
         let fb_size = (self.w, self.h);
-        let r = if self.full {
-            Some([0, 0, self.w, self.h])
+        let regions = if self.full {
+            self.dirty.clear();
+            vec![[0, 0, self.w, self.h]]
         } else {
-            self.dirty
+            std::mem::take(&mut self.dirty)
         };
         self.full = false;
-        self.dirty = None;
-        let [x0, y0, x1, y1] = r?;
-        let (w, h) = (x1 - x0, y1 - y0);
-        if w == 0 || h == 0 {
-            return None;
-        }
-        Some(Patch { fb_size, x: x0, y: y0, w, h, rgba: self.region(x0, y0, w, h) })
+        regions.into_iter().filter_map(|[x0, y0, x1, y1]| {
+            let (w, h) = (x1 - x0, y1 - y0);
+            (w > 0 && h > 0).then(|| Patch { fb_size, x: x0, y: y0, w, h, rgba: self.region(x0, y0, w, h) })
+        }).collect()
     }
 }
 
@@ -239,8 +257,8 @@ impl Handle {
         (f.w as u32, f.h as u32)
     }
 
-    pub fn take_patch(&self) -> Option<Patch> {
-        self.0.fb.lock().unwrap().take_patch()
+    pub fn take_patches(&self) -> Vec<Patch> {
+        self.0.fb.lock().unwrap().take_patches()
     }
 
     pub fn reconnect(&self, cfg: Config) {
@@ -681,9 +699,9 @@ mod tests {
     #[test]
     fn blit_clips_to_framebuffer() {
         let mut f = Frame::new(4, 2);
-        f.take_patch();
+        f.take_patches();
         f.blit(3, 1, 3, 3, &[9u8; 3 * 3 * 4]); // only 1x1 fits
-        let p = f.take_patch().unwrap();
+        let p = f.take_patches().pop().unwrap();
         assert_eq!((p.x, p.y, p.w, p.h), (3, 1, 1, 1));
         assert_eq!(p.rgba, vec![9; 4]);
     }
@@ -701,9 +719,9 @@ mod tests {
         let mut frame = Frame::new(4, 4);
         let pixels: Vec<u8> = (0..16).flat_map(|i| [i, i, i, 255]).collect();
         frame.blit(0, 0, 4, 4, &pixels);
-        frame.take_patch();
+        frame.take_patches();
         frame.copy(0, 0, 1, 1, 4, 4); // clipped to 3x3 with overlapping rows
-        let patch = frame.take_patch().unwrap();
+        let patch = frame.take_patches().pop().unwrap();
         assert_eq!((patch.x, patch.y, patch.w, patch.h), (1, 1, 3, 3));
         assert_eq!(patch.rgba, [pixels[0..12].to_vec(), pixels[16..28].to_vec(), pixels[32..44].to_vec()].concat());
         frame.copy(1, 1, 0, 0, 3, 3);
@@ -728,14 +746,27 @@ mod tests {
     }
 
     #[test]
-    fn dirty_rects_union_and_clear() {
+    fn distant_dirty_rects_stay_separate_and_clear() {
         let mut f = Frame::new(10, 10);
-        f.take_patch(); // initial full
+        f.take_patches(); // initial full
         f.blit(1, 1, 2, 2, &[0; 16]);
         f.blit(5, 6, 1, 1, &[0; 4]);
-        let p = f.take_patch().unwrap();
-        assert_eq!((p.x, p.y, p.w, p.h), (1, 1, 5, 6));
-        assert!(f.take_patch().is_none());
+        let patches = f.take_patches();
+        assert_eq!(patches.len(), 2);
+        assert_eq!((patches[0].x, patches[0].y, patches[0].w, patches[0].h), (1, 1, 2, 2));
+        assert_eq!((patches[1].x, patches[1].y, patches[1].w, patches[1].h), (5, 6, 1, 1));
+        assert!(f.take_patches().is_empty());
+    }
+
+    #[test]
+    fn touching_dirty_rects_merge_into_one_upload() {
+        let mut f = Frame::new(10, 10);
+        f.take_patches();
+        f.blit(1, 1, 2, 2, &[0; 16]);
+        f.blit(3, 1, 1, 2, &[0; 8]);
+        let patches = f.take_patches();
+        assert_eq!(patches.len(), 1);
+        assert_eq!((patches[0].x, patches[0].y, patches[0].w, patches[0].h), (1, 1, 3, 2));
     }
 
     #[test]
@@ -767,7 +798,7 @@ mod tests {
 
     #[test]
     fn empty_frame_has_no_patch() {
-        assert!(Frame::new(0, 0).take_patch().is_none());
+        assert!(Frame::new(0, 0).take_patches().is_empty());
     }
 
     #[test]

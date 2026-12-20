@@ -520,9 +520,9 @@ impl App {
         let Some(live) = &self.live else { return };
         let screen = live.screen.clone();
 
-        // Upload only the changed region to the GPU texture.
-        if let Some(p) = screen.take_patch() {
-            let img = egui::ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba);
+        // Upload only changed regions. All decoded pixels are opaque or transparent black.
+        for p in screen.take_patches() {
+            let img = egui::ColorImage::from_rgba_premultiplied([p.w, p.h], &p.rgba);
             let opts = TextureOptions::LINEAR;
             if self.tex.is_none() || self.tex_size != p.fb_size {
                 if p.w == p.fb_size.0 && p.h == p.fb_size.1 {

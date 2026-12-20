@@ -3,6 +3,8 @@ mod creds;
 #[allow(dead_code)]
 mod keys;
 #[allow(dead_code)]
+mod mcp;
+#[allow(dead_code)]
 mod rfb;
 mod scale;
 #[allow(dead_code)]
@@ -35,6 +37,11 @@ enum Cmd {
         #[arg(long, default_value = "MACBRIDGE_PASSWORD")]
         password_env: String,
     },
+    /// Headless: connect and serve the MCP endpoint (the GUI does this too).
+    Serve {
+        #[arg(long, default_value_t = mcp::DEFAULT_PORT)]
+        port: u16,
+    },
     /// Run a shell command on the Mac over SSH (login shell).
     Exec {
         command: String,
@@ -54,6 +61,7 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     match Cli::parse().cmd {
         Some(Cmd::Setup { host, port, user, password_env }) => {
             let pass = match std::env::var(&password_env) {
@@ -62,6 +70,14 @@ async fn main() -> Result<()> {
             };
             creds::save(&creds::Saved { host, port, user }, &pass)?;
             println!("saved; run `macbridge probe` to test");
+        }
+        Some(Cmd::Serve { port }) => {
+            let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;
+            let token = creds::mcp_token()?;
+            let ssh = ssh::Ssh::new(&cfg);
+            let screen = session::Handle::spawn(cfg);
+            println!("MCP on http://127.0.0.1:{port}/mcp\nadd it to Claude Code with:\n  {}", mcp::client_command(port, &token));
+            mcp::serve(screen, ssh, port, token).await?;
         }
         Some(Cmd::Exec { command, cwd, timeout }) => {
             let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;

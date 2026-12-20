@@ -127,6 +127,23 @@ struct Shared {
     shot: Mutex<Option<(u32, u32)>>,
 }
 
+impl Shared {
+    fn new(tx: mpsc::UnboundedSender<Cmd>, status: watch::Sender<Status>) -> Self {
+        Shared {
+            fb: Mutex::new(Frame::new(0, 0)),
+            tx,
+            status,
+            repaint: OnceLock::new(),
+            shot: Mutex::new(None),
+        }
+    }
+
+    /// `send_replace`, not `send`: `send` drops the value when nobody is subscribed yet.
+    fn set_status(&self, s: Status) {
+        self.status.send_replace(s);
+    }
+}
+
 #[derive(Clone)]
 pub struct Handle(Arc<Shared>);
 
@@ -140,13 +157,7 @@ impl Handle {
     pub fn spawn(cfg: Config) -> Handle {
         let (tx, rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(Status::Connecting);
-        let sh = Arc::new(Shared {
-            fb: Mutex::new(Frame::new(0, 0)),
-            tx,
-            status,
-            repaint: OnceLock::new(),
-            shot: Mutex::new(None),
-        });
+        let sh = Arc::new(Shared::new(tx, status));
         tokio::spawn(run(sh.clone(), rx, cfg));
         Handle(sh)
     }
@@ -341,7 +352,7 @@ pub fn scale_point(p: (i32, i32), from: (u32, u32), to: (u32, u32)) -> (u16, u16
 async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Config) {
     let mut backoff = 1u64;
     loop {
-        let _ = sh.status.send(Status::Connecting);
+        sh.set_status(Status::Connecting);
         match once(&sh, &mut rx, &cfg).await {
             Ok(Exit::NewConfig(c)) => {
                 cfg = c;
@@ -349,7 +360,7 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
             }
             Ok(Exit::Closed) => return,
             Err(e) if e.downcast_ref::<AuthFailed>().is_some() => {
-                let _ = sh.status.send(Status::AuthFailed(e.to_string()));
+                sh.set_status(Status::AuthFailed(e.to_string()));
                 // Wait for new credentials; ignore input meanwhile.
                 loop {
                     match rx.recv().await {
@@ -363,7 +374,8 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
                 }
             }
             Err(e) => {
-                let _ = sh.status.send(Status::Disconnected(format!("{e:#}")));
+                tracing::warn!("vnc: {e:#}");
+                sh.set_status(Status::Disconnected(format!("{e:#}")));
                 let mut new = None;
                 let wait = sleep(Duration::from_secs(backoff));
                 tokio::pin!(wait);
@@ -405,9 +417,10 @@ async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Con
     let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, &cfg.auth))
         .await
         .context("login timed out")??;
+    tracing::info!("vnc connected to {:?} ({}x{})", info.name, info.w, info.h);
     let (mut fw, mut fh) = (info.w, info.h);
     sh.fb.lock().unwrap().resize(fw as usize, fh as usize);
-    let _ = sh.status.send(Status::Connected { w: fw as u32, h: fh as u32, name: info.name });
+    sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: info.name });
     repaint(sh);
     writer.request(false, 0, 0, fw, fh).await?;
 
@@ -440,7 +453,7 @@ async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Con
                         }
                     }
                     if full {
-                        let _ = sh.status.send(Status::Connected { w: fw as u32, h: fh as u32, name: String::new() });
+                        sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: String::new() });
                     }
                     repaint(sh);
                     if erx.is_empty() {
@@ -492,6 +505,15 @@ mod tests {
         let p = f.take_patch().unwrap();
         assert_eq!((p.x, p.y, p.w, p.h), (1, 1, 5, 6));
         assert!(f.take_patch().is_none());
+    }
+
+    #[test]
+    fn status_is_stored_even_without_subscribers() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (status, _) = watch::channel(Status::Connecting);
+        let sh = Arc::new(Shared::new(tx, status));
+        sh.set_status(Status::Connected { w: 1, h: 1, name: String::new() });
+        assert!(matches!(Handle(sh).status(), Status::Connected { .. }));
     }
 
     #[test]

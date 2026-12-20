@@ -81,31 +81,35 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 pub struct Ssh {
-    host: String,
-    user: String,
-    pass: String,
+    creds: std::sync::Mutex<(String, String, String)>, // host, user, password
     conn: Mutex<Option<Handle<Hnd>>>,
 }
 
 impl Ssh {
     pub fn new(cfg: &Config) -> Arc<Ssh> {
-        Arc::new(Ssh {
-            host: cfg.host.clone(),
-            user: cfg.auth.user.clone(),
-            pass: cfg.auth.pass.clone(),
-            conn: Mutex::new(None),
-        })
+        Arc::new(Ssh { creds: std::sync::Mutex::new(Self::creds_of(cfg)), conn: Mutex::new(None) })
+    }
+
+    fn creds_of(cfg: &Config) -> (String, String, String) {
+        (cfg.host.clone(), cfg.auth.user.clone(), cfg.auth.pass.clone())
+    }
+
+    /// New login (e.g. changed in the GUI): drops the old connection.
+    pub async fn update(&self, cfg: &Config) {
+        *self.creds.lock().unwrap() = Self::creds_of(cfg);
+        *self.conn.lock().await = None;
     }
 
     async fn connect(&self) -> Result<Handle<Hnd>> {
+        let (host, user, pass) = self.creds.lock().unwrap().clone();
         let cfg = Arc::new(client::Config::default());
-        let mut h = timeout(Duration::from_secs(10), client::connect(cfg, (self.host.as_str(), 22), Hnd))
+        let mut h = timeout(Duration::from_secs(10), client::connect(cfg, (host.as_str(), 22), Hnd))
             .await
             .context("SSH connect timed out")?
-            .with_context(|| format!("cannot reach SSH on {}", self.host))?;
-        let auth = h.authenticate_password(self.user.clone(), self.pass.clone()).await?;
+            .with_context(|| format!("cannot reach SSH on {host}"))?;
+        let auth = h.authenticate_password(user.clone(), pass).await?;
         if !auth.success() {
-            bail!("SSH login failed for {} (is Remote Login enabled on the Mac?)", self.user);
+            bail!("SSH login failed for {user} (is Remote Login enabled on the Mac?)");
         }
         Ok(h)
     }

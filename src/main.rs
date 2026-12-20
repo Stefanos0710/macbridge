@@ -1,4 +1,7 @@
 #[allow(dead_code)]
+mod agent;
+mod app;
+#[allow(dead_code)]
 mod creds;
 #[allow(dead_code)]
 mod keys;
@@ -96,7 +99,22 @@ async fn main() -> Result<()> {
             std::fs::write(&out, png)?;
             println!("wrote {out} ({w}x{hgt})");
         }
-        None => println!("macbridge: GUI not built yet, try `macbridge --help`"),
+        None => {
+            let rt = tokio::runtime::Handle::current();
+            let opts = eframe::NativeOptions {
+                viewport: eframe::egui::ViewportBuilder::default()
+                    .with_title("macbridge")
+                    .with_inner_size([1280.0, 800.0])
+                    .with_min_inner_size([640.0, 400.0]),
+                ..Default::default()
+            };
+            let res = tokio::task::block_in_place(|| {
+                eframe::run_native("macbridge", opts, Box::new(move |cc| Ok(Box::new(app::App::new(cc, rt)))))
+            });
+            if let Err(e) = res {
+                bail!("GUI error: {e}");
+            }
+        }
     }
     Ok(())
 }

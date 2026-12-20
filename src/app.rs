@@ -77,6 +77,7 @@ pub struct App {
     profiles: Vec<creds::Profile>,
     active_profile: Option<creds::Profile>,
     live: Option<Live>,
+    power: crate::power::Controls,
     bg: Arc<Mutex<Bg>>,
     token: String,
     mcp_cmd: String,
@@ -105,6 +106,7 @@ impl App {
             profiles: Vec::new(),
             active_profile: None,
             live: None,
+            power: crate::power::Controls::default(),
             bg: Arc::new(Mutex::new(Bg::default())),
             mcp_cmd: mcp::client_command(mcp::DEFAULT_PORT, &token),
             logo: brand::texture(&cc.egui_ctx),
@@ -212,8 +214,8 @@ impl App {
         match &mut self.live {
             Some(l) => {
                 l.poll.abort();
-                l.screen.reconnect(cfg.clone());
-                let ssh = l.ssh.clone();
+                l.ssh.update(&cfg);
+                l.screen.reconnect(cfg);
                 self.tex = None;
                 self.tex_size = (0, 0);
                 self.last_ptr = None;
@@ -228,10 +230,7 @@ impl App {
                     bg.note.clear();
                 }
                 let (agent, bg, ctx) = (l.agent.clone(), self.bg.clone(), ctx.clone());
-                l.poll = self.rt.spawn(async move {
-                    ssh.update(&cfg).await;
-                    poll_agent(agent, bg, ctx).await;
-                });
+                l.poll = self.rt.spawn(poll_agent(agent, bg, ctx));
             }
             None => self.start(cfg, ctx),
         }
@@ -370,6 +369,9 @@ impl App {
                     self.changing_login = true;
                 }
                 ui.toggle_value(&mut self.side, "Agent & MCP");
+                if let (Some(live), Some(profile)) = (&self.live, &self.active_profile) {
+                    self.power.show(ui, &profile.connection, &live.ssh, &self.rt);
+                }
             });
         });
     }

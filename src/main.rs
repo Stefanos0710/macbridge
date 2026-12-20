@@ -10,6 +10,7 @@ mod creds;
 mod keys;
 #[allow(dead_code)]
 mod mcp;
+mod power;
 #[allow(dead_code)]
 mod rfb;
 mod scale;

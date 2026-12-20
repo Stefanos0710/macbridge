@@ -80,34 +80,68 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+#[derive(Clone)]
+struct Login {
+    host: String,
+    user: String,
+    pass: String,
+    revision: u64,
+}
+
+struct CachedConnection {
+    revision: u64,
+    handle: Handle<Hnd>,
+}
+
 pub struct Ssh {
-    creds: std::sync::Mutex<(String, String, String)>, // host, user, password
-    conn: Mutex<Option<Handle<Hnd>>>,
+    creds: std::sync::Mutex<Login>,
+    conn: Mutex<Option<CachedConnection>>,
 }
 
 impl Ssh {
     pub fn new(cfg: &Config) -> Arc<Ssh> {
-        Arc::new(Ssh { creds: std::sync::Mutex::new(Self::creds_of(cfg)), conn: Mutex::new(None) })
+        Arc::new(Ssh { creds: std::sync::Mutex::new(Self::creds_of(cfg, 0)), conn: Mutex::new(None) })
     }
 
-    fn creds_of(cfg: &Config) -> (String, String, String) {
-        (cfg.host.clone(), cfg.auth.user.clone(), cfg.auth.pass.clone())
+    /// Pin a power action to the selected Mac, even if the viewer later switches hosts.
+    pub(crate) fn power_connection(&self, host: &str, user: &str) -> Option<Arc<Ssh>> {
+        let creds = self.creds.lock().unwrap();
+        if creds.host != host || creds.user != user {
+            return None;
+        }
+        Some(Arc::new(Ssh { creds: std::sync::Mutex::new(creds.clone()), conn: Mutex::new(None) }))
     }
 
-    /// New login (e.g. changed in the GUI): drops the old connection.
-    pub async fn update(&self, cfg: &Config) {
-        *self.creds.lock().unwrap() = Self::creds_of(cfg);
-        *self.conn.lock().await = None;
+    pub(crate) fn matches_power_target(&self, host: &str, user: &str) -> bool {
+        let creds = self.creds.lock().unwrap();
+        creds.host == host && creds.user == user
     }
 
-    async fn connect(&self) -> Result<Handle<Hnd>> {
-        let (host, user, pass) = self.creds.lock().unwrap().clone();
+    fn creds_of(cfg: &Config, revision: u64) -> Login {
+        Login { host: cfg.host.clone(), user: cfg.auth.user.clone(), pass: cfg.auth.pass.clone(), revision }
+    }
+
+    /// Change the target synchronously; cached SSH sessions are tagged with this login revision.
+    pub fn update(&self, cfg: &Config) {
+        let mut current = self.creds.lock().unwrap();
+        let revision = current.revision.wrapping_add(1);
+        *current = Self::creds_of(cfg, revision);
+    }
+
+    fn ensure_current(&self, revision: u64) -> Result<()> {
+        if self.creds.lock().unwrap().revision != revision {
+            bail!("The selected Mac changed during the SSH connection");
+        }
+        Ok(())
+    }
+
+    async fn connect_to(host: &str, user: &str, pass: &str) -> Result<Handle<Hnd>> {
         let cfg = Arc::new(client::Config::default());
-        let mut h = timeout(Duration::from_secs(10), client::connect(cfg, (host.as_str(), 22), Hnd))
+        let mut h = timeout(Duration::from_secs(10), client::connect(cfg, (host, 22), Hnd))
             .await
             .context("SSH connect timed out")?
             .with_context(|| format!("cannot reach SSH on {host}"))?;
-        let auth = h.authenticate_password(user.clone(), pass).await?;
+        let auth = h.authenticate_password(user.to_owned(), pass.to_owned()).await?;
         if !auth.success() {
             bail!("SSH login failed for {user} (is Remote Login enabled on the Mac?)");
         }
@@ -116,14 +150,20 @@ impl Ssh {
 
     async fn open(&self) -> Result<russh::Channel<client::Msg>> {
         let mut g = self.conn.lock().await;
-        if let Some(h) = g.as_ref() {
-            if let Ok(c) = h.channel_open_session().await {
+        let login = self.creds.lock().unwrap().clone();
+        if g.as_ref().is_some_and(|cached| cached.revision != login.revision) {
+            *g = None;
+        }
+        if let Some(cached) = g.as_ref() {
+            if let Ok(c) = cached.handle.channel_open_session().await {
+                self.ensure_current(login.revision)?;
                 return Ok(c);
             }
         }
-        let h = self.connect().await?;
+        let h = Self::connect_to(&login.host, &login.user, &login.pass).await?;
         let c = h.channel_open_session().await?;
-        *g = Some(h);
+        self.ensure_current(login.revision)?;
+        *g = Some(CachedConnection { revision: login.revision, handle: h });
         Ok(c)
     }
 
@@ -133,8 +173,32 @@ impl Ssh {
             Some(d) => format!("cd {} && {cmd}", shell_quote(d)),
             None => cmd.to_string(),
         };
-        let mut ch = self.open().await?;
+        let ch = self.open().await?;
         ch.exec(true, format!("/bin/zsh -l -c {}", shell_quote(&script))).await?;
+        Self::collect(ch, max).await
+    }
+
+    /// Run only the app's power-management commands as administrator. The saved
+    /// Mac password is sent through SSH stdin, never through the command line.
+    pub(crate) async fn sudo_pmset(&self, args: &[&str]) -> Result<ExecResult> {
+        let login = self.creds.lock().unwrap().clone();
+        if login.pass.contains(['\n', '\r']) {
+            bail!("The Mac password contains a newline and cannot be sent to sudo");
+        }
+        // The connection and sudo password must use the same credentials, even
+        // if the selected Mac changes while this operation is running.
+        let h = Self::connect_to(&login.host, &login.user, &login.pass).await?;
+        let ch = h.channel_open_session().await?;
+        let args = args.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ");
+        ch.exec(true, format!("/usr/bin/sudo -S -k -p '' -- /usr/bin/pmset {args}")).await?;
+        let mut input = login.pass.into_bytes();
+        input.push(b'\n');
+        ch.data_bytes(input).await?;
+        ch.eof().await?;
+        Self::collect(ch, Duration::from_secs(10)).await
+    }
+
+    async fn collect(mut ch: russh::Channel<client::Msg>, max: Duration) -> Result<ExecResult> {
         let mut c = Collect::default();
         let mut code = None;
         let read = async {
@@ -165,6 +229,21 @@ impl Ssh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_switch_invalidates_old_ssh_login_and_keeps_power_target_pinned() {
+        use crate::rfb::Auth;
+        let first = Config { host: "first.local".into(), port: 5900, auth: Auth { user: "user".into(), pass: "first".into() } };
+        let second = Config { host: "second.local".into(), port: 5900, auth: Auth { user: "user".into(), pass: "second".into() } };
+        let ssh = Ssh::new(&first);
+        let revision = ssh.creds.lock().unwrap().revision;
+        let pinned = ssh.power_connection(&first.host, &first.auth.user).unwrap();
+        ssh.update(&second);
+        assert!(ssh.ensure_current(revision).is_err());
+        assert!(ssh.matches_power_target(&second.host, &second.auth.user));
+        assert!(ssh.power_connection(&first.host, &first.auth.user).is_none());
+        assert!(pinned.matches_power_target(&first.host, &first.auth.user));
+    }
 
     #[test]
     fn quoting_survives_single_quotes() {

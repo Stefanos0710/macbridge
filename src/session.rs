@@ -467,6 +467,7 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
             Ok(Exit::Closed) => return,
             Err(e) if e.downcast_ref::<AuthFailed>().is_some() => {
                 sh.set_status(Status::AuthFailed(e.to_string()));
+                repaint(&sh);
                 // Wait for new credentials; ignore input meanwhile.
                 loop {
                     match rx.recv().await {
@@ -483,6 +484,7 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
             Err(e) => {
                 tracing::warn!("vnc: {e:#}");
                 sh.set_status(Status::Disconnected(format!("{e:#}")));
+                repaint(&sh);
                 let mut new = None;
                 let wait = sleep(Duration::from_secs(backoff));
                 tokio::pin!(wait);

@@ -346,9 +346,11 @@ impl App {
             Status::Connecting => { Self::status_chip(ui, WARN, "Connecting"); }
             Status::Disconnected(message) => {
                 Self::status_chip(ui, WARN, "Reconnecting").on_hover_text(message);
+                ui.label(RichText::new(message).color(WARN).small());
             }
             Status::AuthFailed(message) => {
                 Self::status_chip(ui, BAD, "Login failed").on_hover_text(message);
+                ui.label(RichText::new(message).color(BAD).small());
             }
         }
     }

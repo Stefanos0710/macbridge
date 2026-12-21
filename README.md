@@ -14,7 +14,8 @@ macbridge connects Windows to a Mac over your private network. View and control 
 | Feature | What it does |
 | --- | --- |
 | Remote desktop | Connect over VNC or Apple Screen Sharing, automatically reconnect, and switch between fit-to-window and pixel-perfect 1:1 viewing. |
-| Fast stream | Prefer lower-bandwidth 16-bit screen updates, with a full-color option and live receive statistics. |
+| Stream modes | Choose full color, compressed 16-bit updates, or Ultra mode for fast networks. |
+| File downloads | Save a file from the connected Mac to a Windows path over SSH. |
 | Agent control | Let Claude Code or another MCP client take screenshots, click, type, scroll and run SSH commands. |
 | Detached sessions | Start a Claude Code task on the Mac through SSH. It keeps running in `screen` when the viewer disconnects. |
 | Saved connections | Save named Mac profiles with their address, port and username. Keep passwords and the MCP token in Windows Credential Manager. |
@@ -60,7 +61,13 @@ Select **Full screen** in the viewer toolbar or press **F11** to fill the displa
 
 The viewer starts in **Full color**, using 24-bit color and preferring ZRLE compression. Choose **Fast stream** in the viewer toolbar to request 16-bit color and prefer Zlib compression. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
 
+**Ultra** requests uncompressed 16-bit updates and displays smaller strips as they arrive. It is intended for fast links and can require substantially more bandwidth. The server chooses from the supported encodings, so results depend on the Mac and network. Choose **Settings** in the viewer toolbar to adjust scroll sensitivity and direction for the current session.
+
 Updates per second measure incoming screen updates and can drop to zero when the screen is idle. The receive/decode time does not include all delay between an action on the Mac and the image appearing on Windows. The frame rate and latency depend on the Mac's screen-sharing server, screen content and network connection.
+
+### Save files from the Mac
+
+Open **Agent & MCP**, enter an absolute Mac file path and an absolute Windows destination file path under **Save a Mac file**, then select **Save file to Windows**. Remote Login must be enabled for the connected Mac account. The destination folder must already exist and the destination file must have a new name. The transfer shows its byte count and publishes the file after the Mac reports success. The destination filesystem must support hard links.
 
 ### Manage Mac power
 

@@ -1,15 +1,15 @@
 <div align="center">
   <img src="assets/logo.png" width="112" alt="macbridge logo" />
   <h1>macbridge</h1>
-  <p>Remote desktop and agent tools for your Mac, from Windows.</p>
+  <p><strong>Your Mac desktop, one Windows app.</strong><br />Screen sharing, SSH and coding-agent tools in one place.</p>
   <a href="https://github.com/Stefanos0710/macbridge/actions/workflows/windows.yml"><img src="https://github.com/Stefanos0710/macbridge/actions/workflows/windows.yml/badge.svg" alt="Windows build and tests" /></a>
   <img src="https://img.shields.io/badge/platform-Windows-1473e6" alt="Windows" />
   <img src="https://img.shields.io/badge/built%20with-Rust-dea584" alt="Rust" />
 </div>
 
-## Overview
+## What you can do
 
-macbridge combines a Mac screen-sharing client, SSH access and a local [Model Context Protocol](https://modelcontextprotocol.io/) server in one Windows application. Use your Mac interactively and let a coding agent work on the same desktop while you watch.
+macbridge connects Windows to a Mac over your private network. View and control the Mac desktop, run terminal commands over SSH, and let a [Model Context Protocol](https://modelcontextprotocol.io/) client work on the same screen while you watch.
 
 | Feature | What it does |
 | --- | --- |
@@ -42,13 +42,17 @@ The installer builds the release executable, copies it to `~\macbridge\macbridge
 
 To rebuild and update an existing installation, run the installer again after pulling changes.
 
-### Saved connections
+### Manage connections
 
 Open **Connections** in the toolbar to select an existing profile or add a new one. Use **Save profile** to keep its name, IP address or hostname, port and username without starting a connection. Passwords are optional when saving a profile. Leave the password field empty when connecting with a previously saved password. Existing installations automatically include their last saved connection in the profile list.
 
-### Screen stream and power controls
+### Adjust the stream
 
 The viewer starts in **Full color**, using 24-bit color and preferring ZRLE compression. Choose **Fast stream** in the viewer toolbar to request 16-bit color and prefer Zlib compression. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
+
+Updates per second measure incoming screen updates and can drop to zero when the screen is idle. The receive/decode time does not include all delay between an action on the Mac and the image appearing on Windows. The frame rate and latency depend on the Mac's screen-sharing server, screen content and network connection.
+
+### Manage Mac power
 
 Open **Power settings** to disable or restore system sleep, wake the display, or refresh the Mac's power settings. **Power save** first attempts to keep the system awake, enables Low Power Mode when available, and sleeps the display. Changes to system settings require an administrator account on the Mac. Verify lid-closed access on your particular Mac; waking the display requires the Mac to remain reachable over SSH.
 
@@ -93,6 +97,17 @@ The release executable uses the Windows GUI subsystem. To wait for a CLI operati
 - Detached sessions use the macOS `screen` utility, with their logs stored under `~/.macbridge` on the Mac.
 - SSH currently accepts any host key. Use a private, trusted network.
 - The **Skip permission prompts** option in agent mode runs `claude -p --dangerously-skip-permissions`. Enable it only when appropriate for a dedicated Mac.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Waiting for your Mac | Make sure the Mac is awake, connected to the same private network, and has Screen Sharing enabled. Check the saved address and port in **Connections**. |
+| Login failed | Check the Mac account username and password in **Connections** and confirm the account can use Screen Sharing. |
+| Screen feels delayed | Try **Fast stream**, check the displayed receive statistics, and compare the result with **Full color**. |
+| SSH or power controls unavailable | Enable Remote Login for the Mac account. Power settings that change system configuration require administrator privileges. |
+
+The status indicator displays connection errors. Hover over the stream statistics to inspect the last encoding and receive/decode time.
 
 ## Development
 

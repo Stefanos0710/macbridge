@@ -3,8 +3,10 @@
   <h1>macbridge</h1>
   <p><strong>Your Mac desktop, one Windows app.</strong><br />Screen sharing, SSH and coding-agent tools in one place.</p>
   <a href="https://github.com/Stefanos0710/macbridge/actions/workflows/windows.yml"><img src="https://github.com/Stefanos0710/macbridge/actions/workflows/windows.yml/badge.svg" alt="Windows build and tests" /></a>
+  <a href="https://github.com/Stefanos0710/macbridge/releases/latest"><img src="https://img.shields.io/github/v/release/Stefanos0710/macbridge" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows-1473e6" alt="Windows" />
   <img src="https://img.shields.io/badge/built%20with-Rust-dea584" alt="Rust" />
+  <p><a href="https://github.com/Stefanos0710/macbridge/releases/latest"><strong>Download for Windows</strong></a></p>
 </div>
 
 ## What you can do
@@ -39,7 +41,9 @@ To inspect the route from Windows, run `tailscale ping <mac-address>` and `tails
 
 ### 2. Install on Windows
 
-Build prerequisites are [Rust](https://www.rust-lang.org/tools/install) and the MSVC C++ build tools.
+**Download:** get `macbridge.exe` from the [latest release](https://github.com/Stefanos0710/macbridge/releases/latest) and start it. No installer is needed. The file is not code-signed, so SmartScreen may ask you to confirm (**More info** > **Run anyway**).
+
+**Or build from source.** Build prerequisites are [Rust](https://www.rust-lang.org/tools/install) and the MSVC C++ build tools.
 
 ```powershell
 git clone https://github.com/Stefanos0710/macbridge.git

@@ -67,7 +67,9 @@ Updates per second measure incoming screen updates and can drop to zero when the
 
 ### Save files from the Mac
 
-Open **Agent & MCP**, enter an absolute Mac file path and an absolute Windows destination file path under **Save a Mac file**, then select **Save file to Windows**. Remote Login must be enabled for the connected Mac account. The destination folder must already exist and the destination file must have a new name. The transfer shows its byte count and publishes the file after the Mac reports success. The destination filesystem must support hard links.
+In Finder on the Mac, select one file. In macbridge, choose **Save selected file** in the top toolbar, then choose the destination in the Windows save dialog. In full screen, move the pointer to the top edge to reveal the save button. macOS may ask you to allow Finder automation the first time. To enter absolute paths instead, open **Agent & MCP** and expand **Enter paths manually** under **Save a Mac file**.
+
+Remote Login must be enabled for the connected Mac account. The destination folder must already exist and the destination file must have a new name. The transfer shows its byte count and publishes the file after the Mac reports success. The destination filesystem must support hard links.
 
 ### Manage Mac power
 

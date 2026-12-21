@@ -18,22 +18,27 @@ pub struct Auth {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StreamMode {
     Fast,
+    Ultra,
     #[default]
     FullColor,
 }
 
 impl StreamMode {
     fn raw_bytes(self) -> usize {
-        match self { Self::Fast => 2, Self::FullColor => 4 }
+        match self { Self::Fast | Self::Ultra => 2, Self::FullColor => 4 }
     }
 
     fn compact_bytes(self) -> usize {
-        match self { Self::Fast => 2, Self::FullColor => 3 }
+        match self { Self::Fast | Self::Ultra => 2, Self::FullColor => 3 }
+    }
+
+    fn stripe_bytes(self) -> usize {
+        if self == Self::Ultra { 32 * 1024 } else { RAW_STRIPE_BYTES }
     }
 
     fn pixel(self, bytes: &[u8]) -> [u8; 4] {
         match self {
-            Self::Fast => {
+            Self::Fast | Self::Ultra => {
                 let color = u16::from_le_bytes([bytes[0], bytes[1]]);
                 let r = ((color >> 11) & 31) as u8;
                 let g = ((color >> 5) & 63) as u8;
@@ -46,7 +51,7 @@ impl StreamMode {
 
     fn decode_raw(self, mut bytes: Vec<u8>) -> Vec<u8> {
         match self {
-            Self::Fast => {
+            Self::Fast | Self::Ultra => {
                 let mut rgba = Vec::with_capacity(bytes.len() * 2);
                 for pixel in bytes.chunks_exact(2) {
                     rgba.extend(self.pixel(pixel));
@@ -181,7 +186,7 @@ async fn ard_auth<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, a: &Auth) -> Res
 fn set_pixel_format(mode: StreamMode) -> Vec<u8> {
     let mut m = vec![0u8, 0, 0, 0]; // type + 3 padding
     let (bpp, depth, max, shifts) = match mode {
-        StreamMode::Fast => (16, 16, [31u16, 63, 31], [11, 5, 0]),
+        StreamMode::Fast | StreamMode::Ultra => (16, 16, [31u16, 63, 31], [11, 5, 0]),
         StreamMode::FullColor => (32, 24, [255u16; 3], [16, 8, 0]),
     };
     m.extend([bpp, depth, 0, 1]);
@@ -286,6 +291,7 @@ where
     // Fast prefers the simpler Zlib codec; full color keeps the original ZRLE preference.
     let encs = match mode {
         StreamMode::Fast => [6i32, 16, 1, 0, -223],
+        StreamMode::Ultra => [0i32, 1, 6, 16, -223],
         StreamMode::FullColor => [16i32, 1, 0, -223, 6],
     };
     let mut m = vec![2u8, 0];
@@ -469,7 +475,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     async fn read_raw_stripe(&mut self) -> Result<Event> {
         let rect = self.raw_rect.as_mut().unwrap();
         let row_bytes = rect.w as usize * self.mode.raw_bytes();
-        let rows = (RAW_STRIPE_BYTES / row_bytes).max(1).min((rect.h - rect.next_row) as usize) as u16;
+        let rows = (self.mode.stripe_bytes() / row_bytes).max(1).min((rect.h - rect.next_row) as usize) as u16;
         let mut buf = vec![0; row_bytes * rows as usize];
         self.r.read_exact(&mut buf).await?;
         self.update_stats.bytes += buf.len();
@@ -501,7 +507,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     async fn read_zlib_stripe(&mut self) -> Result<Event> {
         let mut pending = self.zlib_rect.take().unwrap();
         let row_bytes = pending.rect.w as usize * self.mode.raw_bytes();
-        let rows = (RAW_STRIPE_BYTES / row_bytes).max(1).min((pending.rect.h - pending.rect.next_row) as usize) as u16;
+        let rows = (self.mode.stripe_bytes() / row_bytes).max(1).min((pending.rect.h - pending.rect.next_row) as usize) as u16;
         let done = pending.rect.next_row + rows == pending.rect.h;
         let mut buf = vec![0; row_bytes * rows as usize];
         let mut produced = 0;
@@ -925,6 +931,36 @@ mod tests {
         assert_eq!(&fast[4..8], &[16, 16, 0, 1]);
         assert_eq!(&fast[8..14], &[0, 31, 0, 63, 0, 31]);
         assert_eq!(&fast[14..17], &[11, 5, 0]);
+        assert_eq!(set_pixel_format(StreamMode::Ultra), fast);
+        assert_eq!(StreamMode::Ultra.stripe_bytes(), 32 * 1024);
+    }
+
+    #[tokio::test]
+    async fn ultra_mode_requests_raw_encoding_before_compressed_fallbacks() {
+        let (client, mut server) = duplex(1 << 20);
+        let peer = tokio::spawn(async move {
+            none_server(&mut server, 2, 1).await;
+            let mut format = [0; 20];
+            server.read_exact(&mut format).await.unwrap();
+            assert_eq!(format.as_slice(), set_pixel_format(StreamMode::Ultra));
+            assert_eq!(server.read_u8().await.unwrap(), 2);
+            server.read_u8().await.unwrap();
+            let count = server.read_u16().await.unwrap();
+            let mut encodings = Vec::new();
+            for _ in 0..count { encodings.push(server.read_i32().await.unwrap()); }
+            assert_eq!(encodings, [0, 1, 6, 16, -223]);
+            let mut update = vec![0, 0, 0, 1];
+            update.extend(rect_hdr(0, 0, 2, 1, 0));
+            update.extend([0x00, 0xf8, 0xe0, 0x07]);
+            server.write_all(&update).await.unwrap();
+            server
+        });
+        let (mut reader, _writer, _) = connect(client, &auth(), StreamMode::Ultra).await.unwrap();
+        assert_eq!(reader.next_event().await.unwrap(), Event::Update {
+            x: 0, y: 0, w: 2, h: 1, rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+        });
+        assert!(matches!(reader.next_event().await.unwrap(), Event::UpdateComplete(_)));
+        peer.await.unwrap();
     }
 
     #[tokio::test]

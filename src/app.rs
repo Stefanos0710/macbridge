@@ -75,6 +75,13 @@ struct Bg {
     mcp_error: String,
 }
 
+#[derive(Default)]
+struct DownloadState {
+    busy: bool,
+    bytes: u64,
+    message: String,
+}
+
 pub struct App {
     rt: tokio::runtime::Handle,
     form: Form,
@@ -100,6 +107,11 @@ pub struct App {
     last_ptr: Option<(u16, u16, u8)>,
     mods: egui::Modifiers,
     scroll_acc: f32,
+    scroll_points_per_tick: f32,
+    reverse_scroll: bool,
+    remote_file: String,
+    local_file: String,
+    download: Arc<Mutex<DownloadState>>,
 }
 
 impl App {
@@ -130,6 +142,11 @@ impl App {
             last_ptr: None,
             mods: egui::Modifiers::NONE,
             scroll_acc: 0.0,
+            scroll_points_per_tick: SCROLL_POINTS_PER_TICK,
+            reverse_scroll: false,
+            remote_file: String::new(),
+            local_file: String::new(),
+            download: Arc::new(Mutex::new(DownloadState::default())),
         };
         match creds::connections() {
             Ok(Some(connections)) => {
@@ -389,11 +406,61 @@ impl App {
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let Some(live) = &self.live else { return };
         let agent = live.agent.clone();
+        let ssh = live.ssh.clone();
         let (mcp_error, st, checked, agent_error, log, note) = {
             let b = self.bg.lock().unwrap();
             (b.mcp_error.clone(), b.agent.clone(), b.agent_checked, b.agent_error.clone(), b.log.clone(), b.note.clone())
         };
         egui::ScrollArea::vertical().show(ui, |ui| {
+            card().show(ui, |ui| {
+                ui.label(RichText::new("Save a Mac file").size(16.0).strong());
+                ui.label("Mac file path");
+                ui.add(egui::TextEdit::singleline(&mut self.remote_file).hint_text("/Users/name/Documents/file.pdf").desired_width(f32::INFINITY));
+                ui.label("Windows destination file");
+                ui.add(egui::TextEdit::singleline(&mut self.local_file).hint_text(r"C:\Users\name\Downloads\file.pdf").desired_width(f32::INFINITY));
+                let (busy, bytes, message) = {
+                    let state = self.download.lock().unwrap();
+                    (state.busy, state.bytes, state.message.clone())
+                };
+                if ui.add_enabled(!busy, egui::Button::new("Save file to Windows")).clicked() {
+                    let remote = self.remote_file.trim().to_owned();
+                    let destination = std::path::PathBuf::from(self.local_file.trim());
+                    if !remote.starts_with('/') || !destination.is_absolute() {
+                        self.download.lock().unwrap().message = "Enter absolute paths for both files.".into();
+                    } else if let Some(profile) = &self.active_profile {
+                        if let Some(target) = ssh.power_connection(&profile.connection.host, &profile.connection.user) {
+                            let state = self.download.clone();
+                            let ctx = ui.ctx().clone();
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.busy = true;
+                                s.bytes = 0;
+                                s.message.clear();
+                            }
+                            self.rt.spawn(async move {
+                                let progress = state.clone();
+                                let progress_ctx = ctx.clone();
+                                let result = target.download(&remote, &destination, Duration::from_secs(30), move |bytes| {
+                                    progress.lock().unwrap().bytes = bytes;
+                                    progress_ctx.request_repaint();
+                                }).await;
+                                let mut s = state.lock().unwrap();
+                                s.busy = false;
+                                s.message = match result {
+                                    Ok(bytes) => format!("Saved {bytes} bytes to {}", destination.display()),
+                                    Err(error) => format!("Download failed: {error:#}"),
+                                };
+                                ctx.request_repaint();
+                            });
+                        } else {
+                            self.download.lock().unwrap().message = "The selected Mac is still connecting. Try again shortly.".into();
+                        }
+                    }
+                }
+                if busy { ui.label(format!("Downloading… {bytes} bytes")); }
+                if !message.is_empty() { ui.label(message); }
+            });
+            ui.add_space(8.0);
             ui.label(RichText::new("Agent & MCP").size(21.0).strong());
             ui.label(RichText::new("Control the Mac with your coding agent.").weak());
             ui.add_space(8.0);
@@ -491,16 +558,23 @@ impl App {
                 if ui.button("Full screen").on_hover_text("Fill the display (F11 to exit)").clicked() {
                     self.set_fullscreen(ui.ctx(), true);
                 }
+                ui.menu_button("Settings", |ui| {
+                    ui.label("Scroll sensitivity (lower is faster)");
+                    ui.add(egui::Slider::new(&mut self.scroll_points_per_tick, 2.0..=30.0).text("points per tick"));
+                    ui.checkbox(&mut self.reverse_scroll, "Reverse direction");
+                });
                 ui.selectable_value(&mut self.mode, Mode::Actual, "1:1").on_hover_text("One remote pixel per physical display pixel");
                 ui.selectable_value(&mut self.mode, Mode::Fit, "Fit").on_hover_text("Fit the whole Mac screen into this window");
                 let previous = self.stream_mode;
                 egui::ComboBox::from_id_salt("stream_mode")
-                    .selected_text(match self.stream_mode { StreamMode::Fast => "Fast stream", StreamMode::FullColor => "Full color" })
+                    .selected_text(match self.stream_mode { StreamMode::Fast => "Fast stream", StreamMode::FullColor => "Full color", StreamMode::Ultra => "Ultra" })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.stream_mode, StreamMode::Fast, "Fast stream (16-bit)")
                             .on_hover_text("Lower bandwidth and prefer simpler compression");
                         ui.selectable_value(&mut self.stream_mode, StreamMode::FullColor, "Full color (24-bit)")
                             .on_hover_text("Preserve full color depth and prefer ZRLE compression");
+                        ui.selectable_value(&mut self.stream_mode, StreamMode::Ultra, "Ultra (RGB565 raw)")
+                            .on_hover_text("Raw RGB565 updates can use high bandwidth; intended for fast links");
                     });
                 if let Some(live) = &self.live {
                     if previous != self.stream_mode {
@@ -613,12 +687,12 @@ impl App {
                         self.last_ptr = Some((x, y, down));
                     }
                     if resp.hovered() && wheel != 0.0 {
-                        self.scroll_acc += wheel;
-                        while self.scroll_acc.abs() >= SCROLL_POINTS_PER_TICK {
+                        self.scroll_acc += if self.reverse_scroll { -wheel } else { wheel };
+                        while self.scroll_acc.abs() >= self.scroll_points_per_tick {
                             let bit = if self.scroll_acc > 0.0 { 0x08 } else { 0x10 };
                             screen.pointer(x, y, down | bit);
                             screen.pointer(x, y, down);
-                            self.scroll_acc -= SCROLL_POINTS_PER_TICK * self.scroll_acc.signum();
+                            self.scroll_acc -= self.scroll_points_per_tick * self.scroll_acc.signum();
                         }
                     }
                 }

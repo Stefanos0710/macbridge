@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Check tag matches Cargo version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME does not match Cargo version $v" }
+      - name: Test
+        run: cargo +stable test --locked
+      - name: Build release
+        run: cargo +stable build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "macbridge-$env:GITHUB_REF_NAME-windows-x64"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/macbridge.exe, assets/macbridge.ico, README.md, CHANGELOG.md "dist/$name"
+          Compress-Archive "dist/$name/*" "dist/$name.zip"
+          Copy-Item target/release/macbridge.exe dist/macbridge.exe
+          Get-ChildItem dist -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Set-Content dist/SHA256SUMS.txt
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          $section = [regex]::Match((Get-Content CHANGELOG.md -Raw), "(?ms)^## $([regex]::Escape($v))\b[^\n]*\n(.*?)(?=^## |\z)").Groups[1].Value.Trim()
+          if (-not $section) { throw "no CHANGELOG section for $v" }
+          Set-Content dist/notes.md $section
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/*.zip, dist/macbridge.exe, dist/SHA256SUMS.txt) --title "macbridge $v" --notes-file dist/notes.md --verify-tag

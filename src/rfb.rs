@@ -17,8 +17,8 @@ pub struct Auth {
 /// Fast prioritizes lower-bandwidth, lower-complexity screen updates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StreamMode {
-    #[default]
     Fast,
+    #[default]
     FullColor,
 }
 
@@ -286,7 +286,7 @@ where
     // Fast prefers the simpler Zlib codec; full color keeps the original ZRLE preference.
     let encs = match mode {
         StreamMode::Fast => [6i32, 16, 1, 0, -223],
-        StreamMode::FullColor => [16i32, 6, 1, 0, -223],
+        StreamMode::FullColor => [16i32, 1, 0, -223, 6],
     };
     let mut m = vec![2u8, 0];
     m.extend((encs.len() as u16).to_be_bytes());

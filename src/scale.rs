@@ -82,6 +82,17 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_fit_preserves_aspect_ratio_for_different_displays() {
+        let frame = (2880, 1800);
+        let wide = layout((1920.0, 1080.0), frame, Mode::Fit, 1.5);
+        assert!((wide.w - 1728.0).abs() < 0.01 && (wide.h - 1080.0).abs() < 0.01);
+        assert!((wide.x - 96.0).abs() < 0.01 && wide.y.abs() < 0.01);
+        let tall = layout((1080.0, 1920.0), frame, Mode::Fit, 2.0);
+        assert_eq!((tall.w, tall.h), (1080.0, 675.0));
+        assert_eq!(to_fb((540.0, 960.0), tall, frame), Some((1440, 900)));
+    }
+
+    #[test]
     fn empty_framebuffer_is_safe() {
         let r = layout((100.0, 100.0), (0, 0), Mode::Fit, 1.0);
         assert_eq!(to_fb((1.0, 1.0), r, (0, 0)), None);

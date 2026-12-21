@@ -21,6 +21,9 @@ const MUTED: Color32 = Color32::from_rgb(151, 174, 182);
 const OK: Color32 = ACCENT;
 const WARN: Color32 = Color32::from_rgb(245, 196, 103);
 const BAD: Color32 = Color32::from_rgb(248, 136, 136);
+// VNC wheel events usually move a single line on macOS. Translate Windows' scroll
+// distance into enough wheel ticks to keep the remote movement responsive.
+const SCROLL_POINTS_PER_TICK: f32 = 8.0;
 
 struct Live {
     screen: Handle,
@@ -87,6 +90,7 @@ pub struct App {
     tex: Option<TextureHandle>,
     tex_size: (usize, usize),
     mode: Mode,
+    fullscreen: bool,
     stream_mode: StreamMode,
     side: bool,
     prompt: String,
@@ -117,6 +121,7 @@ impl App {
             tex: None,
             tex_size: (0, 0),
             mode: Mode::Fit,
+            fullscreen: false,
             stream_mode: StreamMode::default(),
             side: true,
             prompt: String::new(),
@@ -483,6 +488,9 @@ impl App {
     fn viewer_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Full screen").on_hover_text("Fill the display (F11 to exit)").clicked() {
+                    self.set_fullscreen(ui.ctx(), true);
+                }
                 ui.selectable_value(&mut self.mode, Mode::Actual, "1:1").on_hover_text("One remote pixel per physical display pixel");
                 ui.selectable_value(&mut self.mode, Mode::Fit, "Fit").on_hover_text("Fit the whole Mac screen into this window");
                 let previous = self.stream_mode;
@@ -518,6 +526,11 @@ impl App {
         });
     }
 
+    fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+    }
+
     fn screen_view(&mut self, ui: &mut egui::Ui) {
         let Some(live) = &self.live else { return };
         let screen = live.screen.clone();
@@ -540,7 +553,8 @@ impl App {
         ui.painter().rect_filled(rect, 6.0, Color32::from_rgb(6, 12, 16));
         let fb = screen.size();
         let ppp = ui.ctx().pixels_per_point();
-        let r = scale::layout((rect.width(), rect.height()), fb, self.mode, ppp);
+        let mode = if self.fullscreen { Mode::Fit } else { self.mode };
+        let r = scale::layout((rect.width(), rect.height()), fb, mode, ppp);
         match (&self.tex, r.w > 0.0) {
             (Some(t), true) => {
                 let img_rect = egui::Rect::from_min_size(rect.min + egui::vec2(r.x, r.y), egui::vec2(r.w, r.h));
@@ -600,11 +614,11 @@ impl App {
                     }
                     if resp.hovered() && wheel != 0.0 {
                         self.scroll_acc += wheel;
-                        while self.scroll_acc.abs() >= 40.0 {
+                        while self.scroll_acc.abs() >= SCROLL_POINTS_PER_TICK {
                             let bit = if self.scroll_acc > 0.0 { 0x08 } else { 0x10 };
                             screen.pointer(x, y, down | bit);
                             screen.pointer(x, y, down);
-                            self.scroll_acc -= 40.0 * self.scroll_acc.signum();
+                            self.scroll_acc -= SCROLL_POINTS_PER_TICK * self.scroll_acc.signum();
                         }
                     }
                 }
@@ -626,6 +640,9 @@ impl App {
                 egui::Event::Copy if !saw_cx => combo(screen, &[keys::CMD, b'c' as u32]),
                 egui::Event::Cut if !saw_cx => combo(screen, &[keys::CMD, b'x' as u32]),
                 egui::Event::Key { key, pressed, modifiers, .. } => {
+                    if key == Key::F11 {
+                        continue;
+                    }
                     let shortcut = modifiers.ctrl || modifiers.alt || modifiers.command;
                     if shortcut && key == Key::V && modifiers.ctrl {
                         continue; // handled as Paste above
@@ -779,8 +796,24 @@ fn style(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.live.is_some() && ui.input(|input| input.key_pressed(Key::F11)) {
+            self.set_fullscreen(ui.ctx(), !self.fullscreen);
+        }
         if self.live.is_none() || self.changing_login {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(BASE).inner_margin(16)).show(ui, |ui| self.connect_form(ui));
+            return;
+        }
+        if self.fullscreen {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| self.screen_view(ui));
+            if ui.input(|input| input.pointer.hover_pos().is_some_and(|pos| pos.y <= 48.0)) {
+                egui::Area::new(egui::Id::unique("fullscreen_exit"))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+                    .show(ui.ctx(), |ui| {
+                        if ui.button("Exit full screen (F11)").clicked() {
+                            self.set_fullscreen(ui.ctx(), false);
+                        }
+                    });
+            }
             return;
         }
         egui::Panel::top("bar").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(14, 8))).show(ui, |ui| self.top_bar(ui));

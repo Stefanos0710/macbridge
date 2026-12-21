@@ -28,6 +28,14 @@ In **System Settings → General → Sharing**, enable **Screen Sharing** and **
 
 For detached agent sessions, install Claude Code on the Mac and run `claude` once to sign in.
 
+#### Connect with Tailscale
+
+1. Install [Tailscale](https://tailscale.com/download) on Windows and macOS, sign in, and connect both devices to the same tailnet.
+2. Find the Mac's Tailscale IP address or MagicDNS name in Tailscale. Enter it as the Mac address in macbridge, with port `5900` and your Mac account username and password.
+3. Keep the Mac awake and connected. Screen Sharing provides the desktop, and Remote Login provides SSH for terminal and power controls.
+
+To inspect the route from Windows, run `tailscale ping <mac-address>` and `tailscale status`. Tailscale reports whether the connection is direct or relayed. A direct connection can reduce latency when available. See [Tailscale connection types](https://tailscale.com/docs/reference/connection-types) and its [connectivity troubleshooting guide](https://tailscale.com/docs/reference/troubleshooting/connectivity/connect-device-failure).
+
 ### 2. Install on Windows
 
 Build prerequisites are [Rust](https://www.rust-lang.org/tools/install) and the MSVC C++ build tools.

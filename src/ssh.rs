@@ -176,6 +176,9 @@ impl Ssh {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if remote.is_empty() || remote.contains('\0') { bail!("Invalid remote path"); }
+        if tokio::fs::try_exists(destination).await.context("Cannot check the Windows destination")? {
+            bail!("The destination file already exists. Choose a new name.");
+        }
         let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         // create_new avoids collisions and never follows an existing temporary path.
         let (temp, file) = loop {
@@ -229,6 +232,22 @@ impl Ssh {
         // Hard-link publication is atomic and fails if the destination exists.
         tokio::fs::hard_link(&cleanup.path, destination).await.context("Cannot save download (destination may already exist or the filesystem may not support hard links)")?;
         Ok(bytes)
+    }
+
+    /// Ask Finder for its one selected item. Finder may request automation permission on the Mac.
+    pub async fn selected_finder_file(&self) -> Result<String> {
+        let script = "tell application \"Finder\"\nset selectedItems to selection\nif (count of selectedItems) is not 1 then error \"Select exactly one file in Finder.\"\nset chosenItem to item 1 of selectedItems as alias\nend tell\nPOSIX path of chosenItem";
+        let command = format!("/usr/bin/osascript -e {}", shell_quote(script));
+        let channel = self.open().await?;
+        channel.exec(true, command).await?;
+        let result = Self::collect(channel, Duration::from_secs(30)).await?;
+        if result.timed_out || result.code != Some(0) {
+            bail!("Could not read the Finder selection: {}", result.render());
+        }
+        if result.truncated {
+            bail!("The selected path is too long to retrieve");
+        }
+        finder_path(&result.stdout)
     }
 
     /// Run `cmd` in a login shell (optionally in `cwd`). On timeout returns what arrived so far.
@@ -290,9 +309,27 @@ impl Ssh {
     }
 }
 
+fn finder_path(output: &str) -> Result<String> {
+    // osascript prints exactly one line terminator after the POSIX path.
+    let path = output.strip_suffix('\n').unwrap_or(output);
+    if !path.starts_with('/') || path.ends_with('/') || path.contains('\0') {
+        bail!("Select one regular file in Finder, then try again");
+    }
+    Ok(path.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_selection_keeps_spaces_and_only_removes_the_output_terminator() {
+        assert_eq!(finder_path("/Users/stefanos/My files/report .pdf\n").unwrap(), "/Users/stefanos/My files/report .pdf");
+        assert_eq!(finder_path("/Users/stefanos/file\n\n").unwrap(), "/Users/stefanos/file\n");
+        assert!(finder_path("/Users/stefanos/folder/\n").is_err());
+        assert!(finder_path("no selection\n").is_err());
+        assert!(finder_path("/a\0b\n").is_err());
+    }
 
     #[test]
     fn profile_switch_invalidates_old_ssh_login_and_keeps_power_target_pinned() {

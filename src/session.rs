@@ -65,8 +65,13 @@ impl Frame {
         let mut i = 0;
         while i < self.dirty.len() {
             let [a, b, c, d] = self.dirty[i];
-            if region[0] <= c && region[2] >= a && region[1] <= d && region[3] >= b {
-                region = [region[0].min(a), region[1].min(b), region[2].max(c), region[3].max(d)];
+            let merged = [region[0].min(a), region[1].min(b), region[2].max(c), region[3].max(d)];
+            let merged_area = (merged[2] - merged[0]) * (merged[3] - merged[1]);
+            let separate_area = (region[2] - region[0]) * (region[3] - region[1]) + (c - a) * (d - b);
+            if region[0] <= c && region[2] >= a && region[1] <= d && region[3] >= b
+                && merged_area <= separate_area.saturating_mul(2)
+            {
+                region = merged;
                 self.dirty.swap_remove(i);
                 i = 0;
             } else {
@@ -769,6 +774,17 @@ mod tests {
         let patches = f.take_patches();
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].x, patches[0].y, patches[0].w, patches[0].h), (1, 1, 3, 2));
+    }
+
+    #[test]
+    fn crossing_thin_updates_do_not_upload_the_entire_bounding_box() {
+        let mut frame = Frame::new(1000, 1000);
+        frame.take_patches();
+        frame.blit(0, 500, 1000, 1, &vec![255; 4000]);
+        frame.blit(500, 0, 1, 1000, &vec![255; 4000]);
+        let patches = frame.take_patches();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches.iter().map(|p| p.rgba.len()).sum::<usize>(), 8000);
     }
 
     #[test]

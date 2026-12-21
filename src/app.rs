@@ -395,12 +395,71 @@ impl App {
                     }
                     self.changing_login = true;
                 }
+                let busy = self.download.lock().unwrap().busy;
+                if ui.add_enabled(!busy, egui::Button::new("Save selected file…")).on_hover_text("Select a file in Finder on the Mac first").clicked() {
+                    self.side = true;
+                    self.save_selected_file(ui.ctx());
+                }
                 ui.toggle_value(&mut self.side, "Agent & MCP");
                 if let (Some(live), Some(profile)) = (&self.live, &self.active_profile) {
                     self.power.show(ui, &profile.connection, &live.ssh, &self.rt);
                 }
             });
         });
+    }
+
+    fn save_selected_file(&self, ctx: &egui::Context) {
+        let Some(live) = &self.live else { return };
+        if let Some(target) = self.active_profile.as_ref().and_then(|profile| {
+            live.ssh.power_connection(&profile.connection.host, &profile.connection.user)
+        }) {
+            let state = self.download.clone();
+            let ctx = ctx.clone();
+            {
+                let mut s = state.lock().unwrap();
+                s.busy = true;
+                s.bytes = 0;
+                s.message = "Reading Finder selection…".into();
+            }
+            self.rt.spawn(async move {
+                let result = async {
+                    let remote = target.selected_finder_file().await?;
+                    let name = remote.rsplit('/').next().unwrap_or("Mac file");
+                    let suggested: String = name.chars().map(|c| {
+                        if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c }
+                    }).collect();
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.message = "Choose where to save the file on Windows.".into();
+                    }
+                    ctx.request_repaint();
+                    let destination = tokio::task::spawn_blocking(move || crate::save_dialog::choose_destination(&suggested)).await??;
+                    let Some(destination) = destination else { return Ok::<_, anyhow::Error>(None) };
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.message = "Downloading…".into();
+                    }
+                    ctx.request_repaint();
+                    let progress = state.clone();
+                    let progress_ctx = ctx.clone();
+                    let bytes = target.download(&remote, &destination, Duration::from_secs(30), move |bytes| {
+                        progress.lock().unwrap().bytes = bytes;
+                        progress_ctx.request_repaint();
+                    }).await?;
+                    Ok(Some((destination, bytes)))
+                }.await;
+                let mut s = state.lock().unwrap();
+                s.busy = false;
+                s.message = match result {
+                    Ok(Some((destination, bytes))) => format!("Saved {bytes} bytes to {}", destination.display()),
+                    Ok(None) => "Save cancelled.".into(),
+                    Err(error) => format!("Download failed: {error:#}"),
+                };
+                ctx.request_repaint();
+            });
+        } else {
+            self.download.lock().unwrap().message = "The selected Mac is still connecting. Try again shortly.".into();
+        }
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -414,50 +473,58 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             card().show(ui, |ui| {
                 ui.label(RichText::new("Save a Mac file").size(16.0).strong());
-                ui.label("Mac file path");
-                ui.add(egui::TextEdit::singleline(&mut self.remote_file).hint_text("/Users/name/Documents/file.pdf").desired_width(f32::INFINITY));
-                ui.label("Windows destination file");
-                ui.add(egui::TextEdit::singleline(&mut self.local_file).hint_text(r"C:\Users\name\Downloads\file.pdf").desired_width(f32::INFINITY));
-                let (busy, bytes, message) = {
-                    let state = self.download.lock().unwrap();
-                    (state.busy, state.bytes, state.message.clone())
-                };
-                if ui.add_enabled(!busy, egui::Button::new("Save file to Windows")).clicked() {
-                    let remote = self.remote_file.trim().to_owned();
-                    let destination = std::path::PathBuf::from(self.local_file.trim());
-                    if !remote.starts_with('/') || !destination.is_absolute() {
-                        self.download.lock().unwrap().message = "Enter absolute paths for both files.".into();
-                    } else if let Some(profile) = &self.active_profile {
-                        if let Some(target) = ssh.power_connection(&profile.connection.host, &profile.connection.user) {
-                            let state = self.download.clone();
-                            let ctx = ui.ctx().clone();
-                            {
-                                let mut s = state.lock().unwrap();
-                                s.busy = true;
-                                s.bytes = 0;
-                                s.message.clear();
-                            }
-                            self.rt.spawn(async move {
-                                let progress = state.clone();
-                                let progress_ctx = ctx.clone();
-                                let result = target.download(&remote, &destination, Duration::from_secs(30), move |bytes| {
-                                    progress.lock().unwrap().bytes = bytes;
-                                    progress_ctx.request_repaint();
-                                }).await;
-                                let mut s = state.lock().unwrap();
-                                s.busy = false;
-                                s.message = match result {
-                                    Ok(bytes) => format!("Saved {bytes} bytes to {}", destination.display()),
-                                    Err(error) => format!("Download failed: {error:#}"),
-                                };
-                                ctx.request_repaint();
+                ui.label("Select one file in Finder on your Mac, then choose where to save it on Windows.");
+                let busy = self.download.lock().unwrap().busy;
+                if ui.add_enabled(!busy, egui::Button::new("Save selected Finder file…")).clicked() {
+                    self.save_selected_file(ui.ctx());
+                }
+                ui.collapsing("Enter paths manually", |ui| {
+                    ui.label("Mac file path");
+                    ui.add(egui::TextEdit::singleline(&mut self.remote_file).hint_text("/Users/name/Documents/file.pdf").desired_width(f32::INFINITY));
+                    ui.label("Windows destination file");
+                    ui.add(egui::TextEdit::singleline(&mut self.local_file).hint_text(r"C:\Users\name\Downloads\file.pdf").desired_width(f32::INFINITY));
+                    let busy = self.download.lock().unwrap().busy;
+                    if ui.add_enabled(!busy, egui::Button::new("Save file to Windows")).clicked() {
+                        let remote = self.remote_file.trim().to_owned();
+                        let destination = std::path::PathBuf::from(self.local_file.trim());
+                        if !remote.starts_with('/') || !destination.is_absolute() {
+                            self.download.lock().unwrap().message = "Enter absolute paths for both files.".into();
+                        } else if let Some(profile) = &self.active_profile {
+                            if let Some(target) = ssh.power_connection(&profile.connection.host, &profile.connection.user) {
+                                let state = self.download.clone();
+                                let ctx = ui.ctx().clone();
+                                {
+                                    let mut s = state.lock().unwrap();
+                                    s.busy = true;
+                                    s.bytes = 0;
+                                    s.message.clear();
+                                }
+                                self.rt.spawn(async move {
+                                    let progress = state.clone();
+                                    let progress_ctx = ctx.clone();
+                                    let result = target.download(&remote, &destination, Duration::from_secs(30), move |bytes| {
+                                        progress.lock().unwrap().bytes = bytes;
+                                        progress_ctx.request_repaint();
+                                    }).await;
+                                    let mut s = state.lock().unwrap();
+                                    s.busy = false;
+                                    s.message = match result {
+                                        Ok(bytes) => format!("Saved {bytes} bytes to {}", destination.display()),
+                                        Err(error) => format!("Download failed: {error:#}"),
+                                    };
+                                    ctx.request_repaint();
                             });
                         } else {
                             self.download.lock().unwrap().message = "The selected Mac is still connecting. Try again shortly.".into();
                         }
                     }
                 }
-                if busy { ui.label(format!("Downloading… {bytes} bytes")); }
+                });
+                let (busy, bytes, message) = {
+                    let state = self.download.lock().unwrap();
+                    (state.busy, state.bytes, state.message.clone())
+                };
+                if busy && bytes > 0 { ui.label(format!("{bytes} bytes received")); }
                 if !message.is_empty() { ui.label(message); }
             });
             ui.add_space(8.0);
@@ -883,6 +950,12 @@ impl eframe::App for App {
                 egui::Area::new(egui::Id::unique("fullscreen_exit"))
                     .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
                     .show(ui.ctx(), |ui| {
+                        let busy = self.download.lock().unwrap().busy;
+                        if ui.add_enabled(!busy, egui::Button::new("Save selected file…")).clicked() {
+                            self.set_fullscreen(ui.ctx(), false);
+                            self.side = true;
+                            self.save_selected_file(ui.ctx());
+                        }
                         if ui.button("Exit full screen (F11)").clicked() {
                             self.set_fullscreen(ui.ctx(), false);
                         }

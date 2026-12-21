@@ -18,6 +18,7 @@ mod scale;
 mod session;
 #[allow(dead_code)]
 mod ssh;
+mod save_dialog;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};

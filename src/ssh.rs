@@ -167,6 +167,70 @@ impl Ssh {
         Ok(c)
     }
 
+    /// Download a regular file. Progress receives the number of bytes written.
+    /// The destination must not exist; incomplete transfers leave it untouched.
+    /// `idle_timeout` bounds each wait for remote output, not the total duration.
+    pub async fn download<F>(&self, remote: &str, destination: &std::path::Path, idle_timeout: Duration, mut progress: F) -> Result<u64>
+    where F: FnMut(u64) + Send {
+        use tokio::io::AsyncWriteExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if remote.is_empty() || remote.contains('\0') { bail!("Invalid remote path"); }
+        let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        // create_new avoids collisions and never follows an existing temporary path.
+        let (temp, file) = loop {
+            let path = parent.join(format!(".macbridge-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("Cannot create temporary download file"),
+            }
+        };
+        // Drop the open file before removing its temporary name, including on errors.
+        struct Cleanup {
+            path: std::path::PathBuf,
+            file: Option<tokio::fs::File>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                drop(self.file.take());
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        let mut cleanup = Cleanup { path: temp, file: Some(file) };
+        let mut ch = self.open().await?;
+        let quoted = shell_quote(remote);
+        ch.exec(true, format!("test -f {quoted} && /bin/cat < {quoted}")).await?;
+        let mut bytes = 0u64;
+        let mut status = None;
+        let mut stderr = Vec::new();
+        loop {
+            let msg = timeout(idle_timeout, ch.wait()).await.context("Download stalled")?;
+            match msg {
+                Some(ChannelMsg::Data { data }) => {
+                    cleanup.file.as_mut().unwrap().write_all(&data).await.context("Cannot write download")?;
+                    bytes = bytes.checked_add(data.len() as u64).context("Download size overflow")?;
+                    progress(bytes);
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    let room = 8192usize.saturating_sub(stderr.len());
+                    stderr.extend_from_slice(&data[..data.len().min(room)]);
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
+                Some(ChannelMsg::Close) | None => break,
+                _ => {}
+            }
+        }
+        if status != Some(0) {
+            bail!("Remote download failed (exit {:?}): {}", status, String::from_utf8_lossy(&stderr));
+        }
+        cleanup.file.as_mut().unwrap().flush().await.context("Cannot flush download")?;
+        drop(cleanup.file.take());
+        // Hard-link publication is atomic and fails if the destination exists.
+        tokio::fs::hard_link(&cleanup.path, destination).await.context("Cannot save download (destination may already exist or the filesystem may not support hard links)")?;
+        Ok(bytes)
+    }
+
     /// Run `cmd` in a login shell (optionally in `cwd`). On timeout returns what arrived so far.
     pub async fn exec(&self, cmd: &str, cwd: Option<&str>, max: Duration) -> Result<ExecResult> {
         let script = match cwd {

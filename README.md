@@ -48,7 +48,7 @@ Open **Connections** in the toolbar to select an existing profile or add a new o
 
 ### Screen stream and power controls
 
-The viewer starts in **Fast stream**, which requests 16-bit color and prefers Zlib compression. Choose **Full color** in the viewer toolbar for 24-bit color and the original ZRLE preference. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
+The viewer starts in **Full color**, using 24-bit color and preferring ZRLE compression. Choose **Fast stream** in the viewer toolbar to request 16-bit color and prefer Zlib compression. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
 
 Open **Power settings** to disable or restore system sleep, wake the display, or refresh the Mac's power settings. **Power save** first attempts to keep the system awake, enables Low Power Mode when available, and sleeps the display. Changes to system settings require an administrator account on the Mac. Verify lid-closed access on your particular Mac; waking the display requires the Mac to remain reachable over SSH.
 

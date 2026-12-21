@@ -15,7 +15,7 @@ macbridge connects Windows to a Mac over your private network. View and control 
 | --- | --- |
 | Remote desktop | Connect over VNC or Apple Screen Sharing, automatically reconnect, and switch between fit-to-window and pixel-perfect 1:1 viewing. |
 | Stream modes | Choose full color, compressed 16-bit updates, or Ultra mode for fast networks. |
-| File downloads | Save a file from the connected Mac to a Windows path over SSH. |
+| File downloads | Select a file in Finder and save it to Windows through a save dialog. |
 | Agent control | Let Claude Code or another MCP client take screenshots, click, type, scroll and run SSH commands. |
 | Detached sessions | Start a Claude Code task on the Mac through SSH. It keeps running in `screen` when the viewer disconnects. |
 | Saved connections | Save named Mac profiles with their address, port and username. Keep passwords and the MCP token in Windows Credential Manager. |
@@ -67,9 +67,13 @@ Updates per second measure incoming screen updates and can drop to zero when the
 
 ### Save files from the Mac
 
-In Finder on the Mac, select one file. In macbridge, choose **Save selected file** in the top toolbar, then choose the destination in the Windows save dialog. In full screen, move the pointer to the top edge to reveal the save button. macOS may ask you to allow Finder automation the first time. To enter absolute paths instead, open **Agent & MCP** and expand **Enter paths manually** under **Save a Mac file**.
+1. In the remote Mac desktop, open Finder and select one file.
+2. Select **Save selected file** in the macbridge toolbar. In full screen, move the pointer to the top edge to reveal the button.
+3. Choose a folder and filename in the Windows save dialog. The transfer's progress and result appear in the **Agent & MCP** panel.
 
-Remote Login must be enabled for the connected Mac account. The destination folder must already exist and the destination file must have a new name. The transfer shows its byte count and publishes the file after the Mac reports success. The destination filesystem must support hard links.
+Remote Login must be enabled for the connected Mac account. macOS may ask you to allow Finder automation the first time. Select a new filename in an existing folder on a filesystem that supports hard links. The app publishes the file after the Mac reports success.
+
+To enter paths directly, open **Agent & MCP** and expand **Enter paths manually** under **Save a Mac file**. Use an absolute Mac path and an absolute Windows destination path.
 
 ### Manage Mac power
 
@@ -124,6 +128,7 @@ The release executable uses the Windows GUI subsystem. To wait for a CLI operati
 | Waiting for your Mac | Make sure the Mac is awake, connected to the same private network, and has Screen Sharing enabled. Check the saved address and port in **Connections**. |
 | Login failed | Check the Mac account username and password in **Connections** and confirm the account can use Screen Sharing. |
 | Screen feels delayed | Try **Fast stream**, check the displayed receive statistics, and compare the result with **Full color**. |
+| Cannot save the selected file | Select exactly one file in Finder, check Remote Login and allow Finder automation on the Mac if prompted. Choose a new destination filename on Windows. |
 | SSH or power controls unavailable | Enable Remote Login for the Mac account. Power settings that change system configuration require administrator privileges. |
 
 The status indicator displays connection errors. Hover over the stream statistics to inspect the last encoding and receive/decode time.

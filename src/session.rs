@@ -79,12 +79,27 @@ impl Frame {
             }
         }
         self.dirty.push(region);
-        // Bound the number of GPU uploads when a complex frame has many unrelated regions.
+        // Bound GPU uploads while avoiding a full-screen bounding box for scattered changes.
         if self.dirty.len() > 16 {
-            let merged = self.dirty.drain(..).reduce(|[a, b, c, d], [x, y, w, h]| {
-                [a.min(x), b.min(y), c.max(w), d.max(h)]
-            }).unwrap();
-            self.dirty.push(merged);
+            let mut best = (0, 1, usize::MAX);
+            for i in 0..self.dirty.len() {
+                for j in i + 1..self.dirty.len() {
+                    let [a, b, c, d] = self.dirty[i];
+                    let [x, y, w, h] = self.dirty[j];
+                    let union = (c.max(w) - a.min(x)) * (d.max(h) - b.min(y));
+                    let separate = (c - a) * (d - b) + (w - x) * (h - y);
+                    let extra = union.saturating_sub(separate);
+                    if extra < best.2 {
+                        best = (i, j, extra);
+                    }
+                }
+            }
+            let [x, y, w, h] = self.dirty.swap_remove(best.1);
+            let [a, b, c, d] = &mut self.dirty[best.0];
+            *a = (*a).min(x);
+            *b = (*b).min(y);
+            *c = (*c).max(w);
+            *d = (*d).max(h);
         }
     }
 
@@ -785,6 +800,21 @@ mod tests {
         let patches = frame.take_patches();
         assert_eq!(patches.len(), 2);
         assert_eq!(patches.iter().map(|p| p.rgba.len()).sum::<usize>(), 8000);
+    }
+
+    #[test]
+    fn scattered_updates_stay_small_when_upload_count_is_bounded() {
+        let mut frame = Frame::new(1000, 1000);
+        frame.take_patches();
+        for i in 0..17 {
+            frame.blit(i * 50, i * 50, 1, 1, &[1, 2, 3, 255]);
+        }
+        let patches = frame.take_patches();
+        assert_eq!(patches.len(), 16);
+        assert!(patches.iter().map(|p| p.w * p.h).sum::<usize>() < 3_000);
+        for i in 0..17 {
+            assert!(patches.iter().any(|p| i * 50 >= p.x && i * 50 < p.x + p.w && i * 50 >= p.y && i * 50 < p.y + p.h));
+        }
     }
 
     #[test]

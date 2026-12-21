@@ -56,6 +56,8 @@ Open **Connections** in the toolbar to select an existing profile or add a new o
 
 ### Adjust the stream
 
+Select **Full screen** in the viewer toolbar or press **F11** to fill the display. Press **F11** again or move the pointer to the top edge and choose **Exit full screen**.
+
 The viewer starts in **Full color**, using 24-bit color and preferring ZRLE compression. Choose **Fast stream** in the viewer toolbar to request 16-bit color and prefer Zlib compression. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
 
 Updates per second measure incoming screen updates and can drop to zero when the screen is idle. The receive/decode time does not include all delay between an action on the Mac and the image appearing on Windows. The frame rate and latency depend on the Mac's screen-sharing server, screen content and network connection.

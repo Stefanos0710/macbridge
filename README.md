@@ -15,8 +15,8 @@ macbridge connects Windows to a Mac over your private network. View and control 
 
 | Feature | What it does |
 | --- | --- |
-| Remote desktop | Connect over VNC or Apple Screen Sharing, automatically reconnect, and switch between fit-to-window and pixel-perfect 1:1 viewing. |
-| Stream modes | Choose full color, compressed 16-bit updates, or Ultra mode for fast networks. |
+| Remote desktop | Use Sunshine / Moonlight or VNC in the same window, with automatic fallback, reconnect, fit-to-window and pixel-perfect 1:1 viewing. |
+| Streaming | Request H.264 or HEVC with optional D3D11VA decoding, or select VNC full color, Fast or Ultra. |
 | File downloads | Select a file in Finder and save it to Windows through a save dialog. |
 | Agent control | Let Claude Code or another MCP client take screenshots, click, type, scroll and run SSH commands. |
 | Detached sessions | Start a Claude Code task on the Mac through SSH. It keeps running in `screen` when the viewer disconnects. |
@@ -27,7 +27,7 @@ macbridge connects Windows to a Mac over your private network. View and control 
 
 ### 1. Prepare the Mac
 
-In **System Settings → General → Sharing**, enable **Screen Sharing** and **Remote Login** for the account you want to use. Ensure the Windows PC can reach the Mac over a private network such as Tailscale.
+In **System Settings → General → Sharing**, enable **Screen Sharing** for VNC and **Remote Login** for SSH features. Ensure the Windows PC can reach the Mac over a private network such as Tailscale. For Sunshine, follow the [Intel Mac and Windows helper setup](docs/streaming-upgrade.md#sunshine-on-an-intel-mac).
 
 For detached agent sessions, install Claude Code on the Mac and run `claude` once to sign in.
 
@@ -51,7 +51,7 @@ cd macbridge
 .\scripts\install.ps1
 ```
 
-The installer builds the release executable, copies it to `~\macbridge\macbridge.exe` and creates a branded **macbridge** desktop shortcut. Start macbridge and enter the Mac's address, username and password when prompted. Select **Save & connect** to create a named connection profile and connect to the Mac. The next launch will reconnect using your saved login.
+The installer builds the release executable, copies it to `~\macbridge\macbridge.exe` and creates a branded **macbridge** desktop shortcut. Start macbridge and enter the Mac's address and username. Add the Mac password for SSH and authenticated VNC. Select **Save & connect** to create a named connection profile. The next launch uses the last connected profile and the saved streaming preferences.
 
 To rebuild and update an existing installation, run the installer again after pulling changes.
 
@@ -61,9 +61,13 @@ Open **Connections** in the toolbar to select an existing profile or add a new o
 
 ### Adjust the stream
 
+Choose **Connections** or **Settings** to select a backend. **Auto (Recommended)** tries an already paired Sunshine host first and falls back to VNC when enabled. **Sunshine / Moonlight** starts first-time pairing in the viewer. **VNC** uses the saved Screen Sharing port. The optional [native Moonlight helper](docs/streaming-upgrade.md#windows-client-build) is built separately. The regular installer and release remain usable with VNC alone.
+
+Start with **1080p**, **60 fps**, **20 Mb/s**, **H.264** and **Prefer hardware decoding**. Change the requested resolution, frame rate, bitrate, codec and reconnect policy in **Settings**, then select **Apply & reconnect**. Hover over the active backend to see measurements and the fallback reason. The optional bitrate policy reconnects at a lower rate after eight consecutive poor-quality reports.
+
 Select **Full screen** in the viewer toolbar or press **F11** to fill the display. Press **F11** again or move the pointer to the top edge and choose **Exit full screen**.
 
-The viewer starts in **Full color**, using 24-bit color and preferring ZRLE compression. Choose **Fast stream** in the viewer toolbar to request 16-bit color and prefer Zlib compression. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
+VNC defaults to **Full color**, using 24-bit color and preferring ZRLE compression. Choose **Fast stream** in the viewer toolbar to request 16-bit color and prefer Zlib compression. Switching modes reconnects the screen-sharing session. The toolbar shows received updates per second and bandwidth. Hover over the statistics to see the last encoding and average receive/decode time.
 
 **Ultra** requests uncompressed 16-bit updates and displays smaller strips as they arrive. It is intended for fast links and can require substantially more bandwidth. The server chooses from the supported encodings, so results depend on the Mac and network. Choose **Settings** in the viewer toolbar to adjust scroll sensitivity and direction for the current session.
 
@@ -100,9 +104,12 @@ The GUI and MCP server share the same remote desktop session. The endpoint is bo
 | `screenshot` | Capture the latest Mac screen. |
 | `click`, `double_click`, `drag` | Interact with the desktop using screenshot coordinates. |
 | `scroll`, `type_text`, `key` | Send scrolling, text and keyboard input. |
+| `use_password` | Send the saved Mac password to a focused, masked password field without submitting it. |
 | `ssh_exec` | Run terminal commands on the Mac and retrieve their output. |
 
 Screenshot width defaults to a maximum of 1280 pixels. Click coordinates refer to the latest screenshot, and the viewer handles Windows DPI scaling.
+
+The password tool takes no arguments. Use it only with a trusted MCP client after confirming the focused field is masked. A visible text field can expose the password in a later screenshot.
 
 ## Command line
 
@@ -118,6 +125,8 @@ macbridge agent status
 
 The release executable uses the Windows GUI subsystem. To wait for a CLI operation or see its output, use `Start-Process -Wait` or pipe the command to `Out-Host`.
 
+Headless commands use the saved backend settings and require prior GUI pairing for Moonlight. A probe with `--password-env` explicitly uses VNC. Use `macbridge serve --print-command` only when you need the registration command containing the bearer token.
+
 ## Keyboard and session behavior
 
 - Windows Ctrl maps to Mac Cmd and Alt maps to Option. Pasting types the Windows clipboard text into the remote desktop.
@@ -132,6 +141,7 @@ The release executable uses the Windows GUI subsystem. To wait for a CLI operati
 | Waiting for your Mac | Make sure the Mac is awake, connected to the same private network, and has Screen Sharing enabled. Check the saved address and port in **Connections**. |
 | Login failed | Check the Mac account username and password in **Connections** and confirm the account can use Screen Sharing. |
 | Screen feels delayed | Try **Fast stream**, check the displayed receive statistics, and compare the result with **Full color**. |
+| Moonlight unavailable | Inspect the VNC fallback reason or select **Sunshine / Moonlight** for the connection error. Check helper dependencies, pairing and the [Sunshine troubleshooting guide](docs/streaming-upgrade.md#troubleshooting). |
 | Cannot save the selected file | Select exactly one file in Finder, check Remote Login and allow Finder automation on the Mac if prompted. Choose a new destination filename on Windows. |
 | SSH or power controls unavailable | Enable Remote Login for the Mac account. Power settings that change system configuration require administrator privileges. |
 
@@ -144,6 +154,6 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The release executable is available at `target\release\macbridge.exe`. The Rust application uses egui for the interface, an RFB client for the shared screen, SSH for terminal access, and an HTTP MCP endpoint for agent tools.
+The release executable is available at `target\release\macbridge.exe`. The Rust session actor shares the egui viewer and MCP desktop controls across VNC and the optional native Moonlight backend. SSH runs independently. See the [architecture, verification and MacBook checklist](docs/streaming-upgrade.md).
 
 Design and implementation notes are in [`docs/superpowers/`](docs/superpowers/).

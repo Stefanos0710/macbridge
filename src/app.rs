@@ -366,6 +366,11 @@ impl App {
                 ui.label(RichText::new(format!("{w} × {h}")).monospace().weak().small());
             }
             Status::Connecting => { Self::status_chip(ui, WARN, "Connecting"); }
+            Status::Pairing { pin } => {
+                Self::status_chip(ui, WARN, "Pair Sunshine");
+                ui.label(format!("PIN {pin}"));
+            }
+            Status::Idle => { Self::status_chip(ui, WARN, "Disconnected"); }
             Status::Disconnected(message) => {
                 Self::status_chip(ui, WARN, "Reconnecting").on_hover_text(message);
                 ui.label(RichText::new(message).color(WARN).small());
@@ -703,9 +708,12 @@ impl App {
                 clipped.image(t.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             }
             _ => {
-                let (title, detail, color) = match screen.status() {
+                let status = screen.status();
+                let (title, detail, color) = match &status {
                     Status::AuthFailed(_) => ("Login failed", "Open Connections to update your credentials.", BAD),
                     Status::Disconnected(_) => ("Waiting for your Mac", "macbridge will reconnect automatically.", WARN),
+                    Status::Pairing { pin } => ("Pair Sunshine", pin.as_str(), WARN),
+                    Status::Idle => ("Disconnected", "Reconnect from the toolbar.", WARN),
                     _ => ("Connecting to your Mac", "Preparing the remote desktop…", ACCENT),
                 };
                 let logo_rect = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 52.0), egui::vec2(60.0, 60.0));
@@ -832,11 +840,7 @@ async fn poll_agent(agent: Arc<Agent>, bg: Arc<Mutex<Bg>>, ctx: egui::Context) {
 }
 
 fn type_str(screen: &Handle, t: &str) {
-    for c in t.chars().filter(|c| !c.is_control() || *c == '\n') {
-        let s = keys::char_keysym(c);
-        screen.key(s, true);
-        screen.key(s, false);
-    }
+    screen.queue_text(t.chars().filter(|c| !c.is_control() || *c == '\n').collect());
 }
 
 fn combo(screen: &Handle, syms: &[u32]) {

@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 mod agent;
 mod app;
+mod backend;
 mod brand;
 #[allow(dead_code)]
 mod creds;
@@ -16,6 +17,7 @@ mod rfb;
 mod scale;
 #[allow(dead_code)]
 mod session;
+mod streaming;
 #[allow(dead_code)]
 mod ssh;
 mod save_dialog;

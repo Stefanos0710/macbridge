@@ -1,15 +1,15 @@
-//! The Mac screen session: one actor owns the RFB connection and the framebuffer.
+//! One actor owns the selected remote desktop backend and the framebuffer.
 //! The GUI and the MCP server share a cloneable `Handle`.
 
 use crate::keys;
-use crate::rfb::{self, Auth, AuthFailed, Event, StreamMode, UpdateStats};
+use crate::backend::{self, Event, Session, VideoStats};
+use crate::rfb::{Auth, AuthFailed, StreamMode, UpdateStats};
+use crate::streaming::{BackendKind, Settings};
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 
 #[derive(Clone)]
@@ -22,6 +22,8 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Connecting,
+    Pairing { pin: String },
+    Idle,
     Connected { w: u32, h: u32, name: String },
     /// Will retry automatically.
     Disconnected(String),
@@ -36,20 +38,20 @@ pub struct Patch {
     pub y: usize,
     pub w: usize,
     pub h: usize,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
 }
 
 pub struct Frame {
     w: usize,
     h: usize,
-    px: Vec<u8>,
+    px: Arc<Vec<u8>>,
     dirty: Vec<[usize; 4]>,
     full: bool,
 }
 
 impl Frame {
     fn new(w: usize, h: usize) -> Self {
-        Frame { w, h, px: vec![0; w * h * 4], dirty: Vec::new(), full: true }
+        Frame { w, h, px: Arc::new(vec![0; w * h * 4]), dirty: Vec::new(), full: true }
     }
 
     fn resize(&mut self, w: usize, h: usize) {
@@ -110,7 +112,7 @@ impl Frame {
         let (cw, ch) = (w.min(self.w - x), h.min(self.h - y));
         for row in 0..ch {
             let d = ((y + row) * self.w + x) * 4;
-            self.px[d..d + cw * 4].copy_from_slice(&src[row * w * 4..][..cw * 4]);
+            Arc::make_mut(&mut self.px)[d..d + cw * 4].copy_from_slice(&src[row * w * 4..][..cw * 4]);
         }
         self.mark(x, y, x + cw, y + ch);
     }
@@ -127,7 +129,7 @@ impl Frame {
             let row = if y > sy { ch - 1 - i } else { i };
             let src = ((sy + row) * self.w + sx) * 4;
             let dst = ((y + row) * self.w + x) * 4;
-            self.px.copy_within(src..src + cw * 4, dst);
+            Arc::make_mut(&mut self.px).copy_within(src..src + cw * 4, dst);
         }
         self.mark(x, y, x + cw, y + ch);
     }
@@ -151,22 +153,39 @@ impl Frame {
         self.full = false;
         regions.into_iter().filter_map(|[x0, y0, x1, y1]| {
             let (w, h) = (x1 - x0, y1 - y0);
-            (w > 0 && h > 0).then(|| Patch { fb_size, x: x0, y: y0, w, h, rgba: self.region(x0, y0, w, h) })
+            (w > 0 && h > 0).then(|| Patch { fb_size, x: x0, y: y0, w, h, rgba: if (w, h) == fb_size { self.px.clone() } else { Arc::new(self.region(x0, y0, w, h)) } })
         }).collect()
     }
 }
 
-enum Cmd {
+enum Control {
+    Config(Config),
+    Settings(Settings),
+    Mode(StreamMode),
+    Reconnect,
+    Disconnect,
+    Shutdown,
+}
+
+enum Input {
     Pointer { x: u16, y: u16, buttons: u8 },
     Key { sym: u32, down: bool },
-    SetConfig(Config),
-    SetMode(StreamMode),
+    Text { text: String, reply: Option<oneshot::Sender<Result<()>>> },
+    Password(oneshot::Sender<Result<()>>),
+}
+
+enum Cmd {
+    Control(Control),
+    Input { revision: u64, input: Input },
 }
 
 #[derive(Default)]
 struct StreamStats {
     samples: VecDeque<(Instant, UpdateStats)>,
     encoding: Option<&'static str>,
+    backend: Option<BackendKind>,
+    fallback: Option<String>,
+    video: Option<VideoStats>,
 }
 
 pub struct StreamMetrics {
@@ -174,6 +193,9 @@ pub struct StreamMetrics {
     pub megabits_per_second: f64,
     pub encoding: Option<&'static str>,
     pub receive_ms: Option<f64>,
+    pub backend: Option<BackendKind>,
+    pub fallback: Option<String>,
+    pub video: Option<VideoStats>,
 }
 
 impl StreamStats {
@@ -206,13 +228,17 @@ impl StreamStats {
             megabits_per_second: bytes as f64 * 8.0 / 1_000_000.0,
             encoding: self.encoding,
             receive_ms: (updates > 0).then(|| seconds * 1000.0 / updates as f64),
+            backend: self.backend,
+            fallback: self.fallback.clone(),
+            video: self.video.clone(),
         }
     }
 }
 
 struct Shared {
     fb: Mutex<Frame>,
-    tx: mpsc::UnboundedSender<Cmd>,
+    revision: AtomicU64,
+    publication: Mutex<()>,
     status: watch::Sender<Status>,
     frame_ready: watch::Sender<bool>,
     stats: Mutex<StreamStats>,
@@ -222,11 +248,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(tx: mpsc::UnboundedSender<Cmd>, status: watch::Sender<Status>) -> Self {
+    fn new(status: watch::Sender<Status>) -> Self {
         let (frame_ready, _) = watch::channel(false);
         Shared {
             fb: Mutex::new(Frame::new(0, 0)),
-            tx,
+            revision: AtomicU64::new(0),
+            publication: Mutex::new(()),
             status,
             frame_ready,
             stats: Mutex::new(StreamStats::default()),
@@ -242,22 +269,34 @@ impl Shared {
 }
 
 #[derive(Clone)]
-pub struct Handle(Arc<Shared>);
+pub struct Handle(Arc<Shared>, mpsc::UnboundedSender<Cmd>);
 
-enum Exit {
-    NewConfig(Config),
-    NewMode(StreamMode),
-    Closed,
+impl Shared {
+    fn reset(&self, status: Status, backend: Option<BackendKind>, fallback: Option<String>) -> u64 {
+        let _publication = self.publication.lock().unwrap();
+        let revision = self.revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.frame_ready.send_replace(false);
+        self.fb.lock().unwrap().resize(0, 0);
+        *self.shot.lock().unwrap() = None;
+        *self.stats.lock().unwrap() = StreamStats { backend, fallback, ..Default::default() };
+        self.set_status(status);
+        repaint(self);
+        revision
+    }
 }
 
 impl Handle {
     /// Must be called inside a tokio runtime.
     pub fn spawn(cfg: Config) -> Handle {
+        Self::spawn_with_settings(cfg, Settings::default())
+    }
+
+    pub fn spawn_with_settings(cfg: Config, settings: Settings) -> Handle {
         let (tx, rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(Status::Connecting);
-        let sh = Arc::new(Shared::new(tx, status));
-        tokio::spawn(run(sh.clone(), rx, cfg));
-        Handle(sh)
+        let sh = Arc::new(Shared::new(status));
+        tokio::spawn(run(sh.clone(), rx, cfg, settings.normalized()));
+        Handle(sh, tx)
     }
 
     pub fn set_repaint(&self, f: impl Fn() + Send + Sync + 'static) {
@@ -282,28 +321,74 @@ impl Handle {
     }
 
     pub fn reconnect(&self, cfg: Config) {
-        // A newly selected profile must not expose the previous Mac's frame or shot coordinates.
-        self.0.set_status(Status::Connecting);
-        self.0.frame_ready.send_replace(false);
-        self.0.fb.lock().unwrap().resize(0, 0);
-        *self.0.shot.lock().unwrap() = None;
-        let _ = self.0.tx.send(Cmd::SetConfig(cfg));
+        self.control(Control::Config(cfg), Status::Connecting);
     }
 
     pub fn set_stream_mode(&self, mode: StreamMode) {
-        let _ = self.0.tx.send(Cmd::SetMode(mode));
+        self.control(Control::Mode(mode), Status::Connecting);
+    }
+
+    pub fn set_settings(&self, settings: Settings) {
+        self.control(Control::Settings(settings.normalized()), Status::Connecting);
+    }
+
+    pub fn disconnect(&self) {
+        self.control(Control::Disconnect, Status::Idle);
+    }
+
+    pub fn resume(&self) {
+        self.control(Control::Reconnect, Status::Connecting);
+    }
+
+    fn control(&self, control: Control, status: Status) {
+        self.0.reset(status, None, None);
+        let _ = self.1.send(Cmd::Control(control));
     }
 
     pub fn stream_metrics(&self) -> StreamMetrics {
         self.0.stats.lock().unwrap().metrics()
     }
 
+    pub fn revision(&self) -> u64 {
+        self.0.revision.load(Ordering::SeqCst)
+    }
+
+    fn connected_revision(&self) -> Result<u64> {
+        let revision = self.revision();
+        if !matches!(self.status(), Status::Connected { .. }) {
+            bail!("The remote desktop is not connected");
+        }
+        Ok(revision)
+    }
+
+    fn send_input(&self, revision: u64, input: Input) -> Result<()> {
+        self.1.send(Cmd::Input { revision, input }).map_err(|_| anyhow::anyhow!("Screen session ended"))
+    }
+
+    fn pointer_at(&self, revision: u64, x: u16, y: u16, buttons: u8) {
+        let _ = self.send_input(revision, Input::Pointer { x, y, buttons });
+    }
+
+    fn key_at(&self, revision: u64, sym: u32, down: bool) {
+        let _ = self.send_input(revision, Input::Key { sym, down });
+    }
+
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
-        let _ = self.0.tx.send(Cmd::Pointer { x, y, buttons });
+        if let Ok(revision) = self.connected_revision() {
+            self.pointer_at(revision, x, y, buttons);
+        }
     }
 
     pub fn key(&self, sym: u32, down: bool) {
-        let _ = self.0.tx.send(Cmd::Key { sym, down });
+        if let Ok(revision) = self.connected_revision() {
+            self.key_at(revision, sym, down);
+        }
+    }
+
+    pub fn queue_text(&self, text: String) {
+        if let Ok(revision) = self.connected_revision() {
+            let _ = self.send_input(revision, Input::Text { text, reply: None });
+        }
     }
 
     /// Wait until connected, or fail with the current status text.
@@ -314,6 +399,8 @@ impl Handle {
                 match &*rx.borrow_and_update() {
                     Status::Connected { .. } => return Ok(()),
                     Status::AuthFailed(m) => return Err(anyhow::anyhow!("Mac login failed: {m}")),
+                    Status::Pairing { .. } => bail!("Complete Sunshine pairing in the viewer"),
+                    Status::Idle => bail!("The remote desktop is disconnected"),
                     _ => {}
                 }
                 if rx.changed().await.is_err() {
@@ -345,18 +432,19 @@ impl Handle {
 
     pub async fn click(&self, x: i32, y: i32, button: u8, count: u32) -> Result<()> {
         self.wait_connected(Duration::from_secs(5)).await?;
+        let revision = self.connected_revision()?;
         let (x, y) = self.from_shot(x, y);
         let mask = match button {
             2 => 0x02,
             3 => 0x04,
             _ => 0x01,
         };
-        self.pointer(x, y, 0);
+        self.pointer_at(revision, x, y, 0);
         sleep(Duration::from_millis(30)).await;
         for _ in 0..count.max(1) {
-            self.pointer(x, y, mask);
+            self.pointer_at(revision, x, y, mask);
             sleep(Duration::from_millis(40)).await;
-            self.pointer(x, y, 0);
+            self.pointer_at(revision, x, y, 0);
             sleep(Duration::from_millis(60)).await;
         }
         Ok(())
@@ -364,57 +452,65 @@ impl Handle {
 
     pub async fn drag(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
         self.wait_connected(Duration::from_secs(5)).await?;
+        let revision = self.connected_revision()?;
         let (a, b) = (self.from_shot(x1, y1), self.from_shot(x2, y2));
-        self.pointer(a.0, a.1, 0);
+        self.pointer_at(revision, a.0, a.1, 0);
         sleep(Duration::from_millis(40)).await;
-        self.pointer(a.0, a.1, 1);
+        self.pointer_at(revision, a.0, a.1, 1);
         sleep(Duration::from_millis(80)).await;
         for i in 1..=10u32 {
             let lerp = |p: u16, q: u16| (p as i32 + (q as i32 - p as i32) * i as i32 / 10) as u16;
-            self.pointer(lerp(a.0, b.0), lerp(a.1, b.1), 1);
+            self.pointer_at(revision, lerp(a.0, b.0), lerp(a.1, b.1), 1);
             sleep(Duration::from_millis(20)).await;
         }
-        self.pointer(b.0, b.1, 0);
+        self.pointer_at(revision, b.0, b.1, 0);
         Ok(())
     }
 
     /// `clicks` > 0 scrolls down, < 0 up (wheel buttons 5 / 4).
     pub async fn scroll(&self, x: i32, y: i32, clicks: i32) -> Result<()> {
         self.wait_connected(Duration::from_secs(5)).await?;
+        let revision = self.connected_revision()?;
         let (x, y) = self.from_shot(x, y);
-        self.pointer(x, y, 0);
+        self.pointer_at(revision, x, y, 0);
         let mask = if clicks > 0 { 0x10 } else { 0x08 };
         for _ in 0..clicks.unsigned_abs().min(100) {
-            self.pointer(x, y, mask);
+            self.pointer_at(revision, x, y, mask);
             sleep(Duration::from_millis(15)).await;
-            self.pointer(x, y, 0);
+            self.pointer_at(revision, x, y, 0);
             sleep(Duration::from_millis(15)).await;
         }
         Ok(())
     }
 
     pub async fn type_text(&self, text: &str) -> Result<()> {
-        self.wait_connected(Duration::from_secs(5)).await?;
-        for c in text.chars() {
-            let sym = keys::char_keysym(c);
-            self.key(sym, true);
-            sleep(Duration::from_millis(6)).await;
-            self.key(sym, false);
-            sleep(Duration::from_millis(6)).await;
-        }
-        Ok(())
+        let revision = self.connected_revision()?;
+        let (reply, result) = oneshot::channel();
+        self.send_input(revision, Input::Text { text: text.to_owned(), reply: Some(reply) })?;
+        timeout(Duration::from_secs(30), result).await
+            .context("Text entry timed out")?.context("Screen connection changed")?
+    }
+
+    pub async fn use_password(&self) -> Result<()> {
+        let revision = self.connected_revision()?;
+        let (reply, result) = oneshot::channel();
+        self.send_input(revision, Input::Password(reply))?;
+        timeout(Duration::from_secs(10), result).await
+            .context("Password entry timed out; inspect the field before retrying")?
+            .context("Screen connection changed; inspect the field before retrying")?
     }
 
     pub async fn press(&self, combo: &str) -> Result<()> {
         let syms = keys::parse_combo(combo)?;
         self.wait_connected(Duration::from_secs(5)).await?;
+        let revision = self.connected_revision()?;
         for &s in &syms {
-            self.key(s, true);
+            self.key_at(revision, s, true);
             sleep(Duration::from_millis(15)).await;
         }
         sleep(Duration::from_millis(30)).await;
         for &s in syms.iter().rev() {
-            self.key(s, false);
+            self.key_at(revision, s, false);
             sleep(Duration::from_millis(15)).await;
         }
         Ok(())
@@ -424,6 +520,7 @@ impl Handle {
     pub async fn screenshot_png(&self, max_w: u32) -> Result<(Vec<u8>, (u32, u32))> {
         self.wait_connected(Duration::from_secs(5)).await?;
         self.wait_frame(Duration::from_secs(5)).await?;
+        let revision = self.connected_revision()?;
         let (w, h, px) = {
             let f = self.0.fb.lock().unwrap();
             (f.w as u32, f.h as u32, f.px.clone())
@@ -433,7 +530,7 @@ impl Handle {
         }
         let (nw, nh) = shot_size(w, h, max_w);
         let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let img = image::RgbaImage::from_raw(w, h, px).context("bad frame")?;
+            let img = image::RgbaImage::from_raw(w, h, Arc::unwrap_or_clone(px)).context("bad frame")?;
             let img = if (nw, nh) != (w, h) {
                 image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
             } else {
@@ -444,6 +541,10 @@ impl Handle {
             Ok(out.into_inner())
         })
         .await??;
+        let _publication = self.0.publication.lock().unwrap();
+        if revision != self.revision() {
+            bail!("Screen connection changed while capturing screenshot");
+        }
         *self.0.shot.lock().unwrap() = Some((nw, nh));
         Ok((png, (nw, nh)))
     }
@@ -468,67 +569,85 @@ pub fn scale_point(p: (i32, i32), from: (u32, u32), to: (u32, u32)) -> (u16, u16
     (f(p.0, from.0, to.0), f(p.1, from.1, to.1))
 }
 
-async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Config) {
+async fn receive_control(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Control {
+    loop {
+        match rx.recv().await {
+            Some(Cmd::Control(control)) => return control,
+            Some(Cmd::Input { .. }) => {}
+            None => return Control::Shutdown,
+        }
+    }
+}
+
+async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Config, mut settings: Settings) {
     let mut backoff = 1u64;
     let mut mode = StreamMode::default();
+    let mut stopped = false;
     loop {
-        sh.frame_ready.send_replace(false);
-        *sh.stats.lock().unwrap() = StreamStats::default();
-        sh.set_status(Status::Connecting);
-        match once(&sh, &mut rx, &cfg, mode).await {
-            Ok(Exit::NewConfig(c)) => {
-                cfg = c;
-                backoff = 1;
-            }
-            Ok(Exit::NewMode(next)) => {
-                mode = next;
-                backoff = 1;
-            }
-            Ok(Exit::Closed) => return,
-            Err(e) if e.downcast_ref::<AuthFailed>().is_some() => {
-                sh.set_status(Status::AuthFailed(e.to_string()));
-                repaint(&sh);
-                // Wait for new credentials; ignore input meanwhile.
-                loop {
-                    match rx.recv().await {
-                        Some(Cmd::SetConfig(c)) => {
-                            cfg = c;
-                            break;
+        let control = if stopped {
+            receive_control(&mut rx).await
+        } else {
+            let mut last_error = None;
+            let mut requested_control = None;
+            for &kind in settings.backends() {
+                let revision = sh.reset(Status::Connecting, Some(kind), last_error.as_ref().map(|e: &anyhow::Error| e.to_string()));
+                let result = match kind {
+                    BackendKind::Vnc => {
+                        let opening = backend::Vnc::connect(&cfg.host, cfg.port, &cfg.auth, mode);
+                        tokio::select! {
+                            biased;
+                            control = receive_control(&mut rx) => Ok(control),
+                            opened = opening => match opened {
+                                Ok(mut connected) => {
+                                    let result = run_connected(&sh, &mut rx, &cfg, revision, &mut connected).await;
+                                    connected.close().await;
+                                    result
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
-                        Some(Cmd::SetMode(next)) => mode = next,
-                        Some(_) => {}
-                        None => return,
+                    }
+                    BackendKind::Moonlight => Err(anyhow::anyhow!("Moonlight native backend unavailable")),
+                };
+                match result {
+                    Ok(control) => { requested_control = Some(control); break; }
+                    Err(error) => {
+                        if matches!(sh.status.borrow().clone(), Status::Connected { .. }) { backoff = 1; }
+                        last_error = Some(error);
                     }
                 }
             }
-            Err(e) => {
-                tracing::warn!("vnc: {e:#}");
-                sh.set_status(Status::Disconnected(format!("{e:#}")));
-                repaint(&sh);
-                let mut new = None;
-                let wait = sleep(Duration::from_secs(backoff));
-                tokio::pin!(wait);
-                loop {
+            if let Some(control) = requested_control {
+                control
+            } else {
+                let error = last_error.expect("at least one backend");
+                let authentication_failed = error.downcast_ref::<AuthFailed>().is_some();
+                let retry = settings.automatic_reconnect && !authentication_failed;
+                let status = if authentication_failed { Status::AuthFailed(error.to_string()) }
+                    else { Status::Disconnected(error.to_string()) };
+                sh.reset(status, None, None);
+                if retry {
+                    let delay = Duration::from_secs(backoff);
+                    backoff = (backoff * 2).min(10);
                     tokio::select! {
-                        _ = &mut wait => break,
-                        c = rx.recv() => match c {
-                            Some(Cmd::SetConfig(c)) => { new = Some(c); break; }
-                            Some(Cmd::SetMode(next)) => { mode = next; new = Some(cfg.clone()); break; }
-                            Some(_) => {}
-                            None => return,
-                        },
+                        biased;
+                        control = receive_control(&mut rx) => control,
+                        _ = sleep(delay) => continue,
                     }
-                }
-                match new {
-                    Some(c) => {
-                        cfg = c;
-                        backoff = 1;
-                    }
-                    None => backoff = (backoff * 2).min(10),
+                } else {
+                    receive_control(&mut rx).await
                 }
             }
+        };
+        match control {
+            Control::Config(next) => { cfg = next; stopped = false; }
+            Control::Settings(next) => { settings = next; stopped = false; }
+            Control::Mode(next) => mode = next,
+            Control::Reconnect => stopped = false,
+            Control::Disconnect => { stopped = true; sh.reset(Status::Idle, None, None); }
+            Control::Shutdown => { sh.reset(Status::Idle, None, None); return; }
         }
-        repaint(&sh);
+        backoff = 1;
     }
 }
 
@@ -538,95 +657,91 @@ fn repaint(sh: &Shared) {
     }
 }
 
-async fn once(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, mode: StreamMode) -> Result<Exit> {
-    let stream = timeout(Duration::from_secs(10), TcpStream::connect((cfg.host.as_str(), cfg.port)))
-        .await
-        .context("connect timed out")?
-        .with_context(|| format!("cannot reach {}:{}", cfg.host, cfg.port))?;
-    stream.set_nodelay(true).ok();
-    run_stream(sh, rx, cfg, stream, mode).await
-}
-
-async fn run_stream<S>(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, stream: S, mode: StreamMode) -> Result<Exit>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, &cfg.auth, mode))
-        .await
-        .context("login timed out")??;
-    tracing::info!("vnc connected to {:?} ({}x{})", info.name, info.w, info.h);
-    let (mut fw, mut fh) = (info.w, info.h);
-    let name = info.name;
-    sh.fb.lock().unwrap().resize(fw as usize, fh as usize);
-    sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: name.clone() });
-    repaint(sh);
-    writer.request(false, 0, 0, fw, fh).await?;
-
-    let (etx, mut erx) = mpsc::channel(64);
-    let reader_task = tokio::spawn(async move {
-        loop {
-            let ev = reader.next_event().await;
-            let stop = ev.is_err();
-            if etx.send(ev).await.is_err() || stop {
-                break;
+fn publish(sh: &Shared, revision: u64, event: Event) {
+    let _publication = sh.publication.lock().unwrap();
+    if sh.revision.load(Ordering::SeqCst) != revision {
+        return;
+    }
+    match event {
+        Event::Connected { w, h, name } => {
+            sh.fb.lock().unwrap().resize(w as usize, h as usize);
+            sh.set_status(Status::Connected { w: w.into(), h: h.into(), name });
+        }
+        Event::Patch { x, y, w, h, rgba } => sh.fb.lock().unwrap().blit(x as _, y as _, w as _, h as _, &rgba),
+        Event::Copy { sx, sy, x, y, w, h } => sh.fb.lock().unwrap().copy(sx as _, sy as _, x as _, y as _, w as _, h as _),
+        Event::Resize { w, h } => {
+            sh.fb.lock().unwrap().resize(w as usize, h as usize);
+            sh.frame_ready.send_replace(false);
+            *sh.shot.lock().unwrap() = None;
+            let current = sh.status.borrow().clone();
+            if let Status::Connected { name, .. } = current {
+                sh.set_status(Status::Connected { w: w.into(), h: h.into(), name });
             }
         }
-    });
-    let res: Result<Exit> = async {
-        let mut full = false;
-        let mut received_pixels = false;
-        loop {
-            tokio::select! {
-                ev = erx.recv() => {
-                    let ev = ev.context("connection closed")??;
-                    if let Event::UpdateComplete(stats) = ev {
-                        sh.stats.lock().unwrap().record(stats);
-                        let incremental = !full && (received_pixels || *sh.frame_ready.borrow());
-                        sh.frame_ready.send_if_modified(|ready| {
-                            let changed = *ready != incremental;
-                            *ready = incremental;
-                            changed
-                        });
-                        // One new request per completed update, including empty updates.
-                        writer.request(incremental, 0, 0, fw, fh).await?;
-                        full = false;
-                        received_pixels = false;
+        Event::UpdateComplete { stats, ready } => {
+            sh.stats.lock().unwrap().record(stats);
+            sh.frame_ready.send_replace(ready);
+        }
+        Event::Frame { w, h, rgba } => {
+            let mut fb = sh.fb.lock().unwrap();
+            let changed_size = (fb.w, fb.h) != (w as usize, h as usize);
+            *fb = Frame { w: w.into(), h: h.into(), px: rgba, dirty: Vec::new(), full: true };
+            if changed_size {
+                *sh.shot.lock().unwrap() = None;
+                sh.set_status(Status::Connected { w: w.into(), h: h.into(), name: "Sunshine desktop".into() });
+            }
+            sh.frame_ready.send_replace(true);
+        }
+        Event::VideoStats(stats) => sh.stats.lock().unwrap().video = Some(stats),
+        Event::Pairing(pin) => sh.set_status(Status::Pairing { pin }),
+    }
+    repaint(sh);
+}
+
+async fn run_connected<B: Session>(
+    sh: &Shared, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, revision: u64, connected: &mut B,
+) -> Result<Control> {
+    loop {
+        tokio::select! {
+            command = rx.recv() => match command {
+                None => return Ok(Control::Shutdown),
+                Some(Cmd::Control(control)) => return Ok(control),
+                Some(Cmd::Input { revision: requested, input }) => {
+                    if requested != revision || requested != sh.revision.load(Ordering::SeqCst)
+                        || !matches!(*sh.status.borrow(), Status::Connected { .. }) {
                         continue;
                     }
-                    {
-                        let mut f = sh.fb.lock().unwrap();
-                        match ev {
-                            Event::Update { x, y, w, h, rgba } => {
-                                f.blit(x as _, y as _, w as _, h as _, &rgba);
-                                received_pixels = true;
+                    match input {
+                        Input::Pointer { x, y, buttons } => connected.pointer(x, y, buttons).await?,
+                        Input::Key { sym, down } => connected.key(sym, down).await?,
+                        Input::Text { text, reply } => {
+                            if reply.as_ref().is_some_and(|r| r.is_closed()) { continue; }
+                            let result = connected.text(&text).await;
+                            let failed = result.is_err();
+                            if let Some(reply) = reply { let _ = reply.send(result); }
+                            if failed { bail!("Remote text entry failed"); }
+                        }
+                        Input::Password(reply) => {
+                            if reply.is_closed() { continue; }
+                            if cfg.auth.pass.is_empty() || cfg.auth.pass.chars().any(char::is_control) {
+                                let _ = reply.send(Err(anyhow::anyhow!("The Mac password is empty or contains control characters")));
+                                continue;
                             }
-                            Event::Copy { sx, sy, x, y, w, h } => f.copy(sx as _, sy as _, x as _, y as _, w as _, h as _),
-                            Event::Resize { w, h } => {
-                                f.resize(w as _, h as _);
-                                (fw, fh) = (w, h);
-                                full = true;
-                                received_pixels = false;
-                                sh.frame_ready.send_replace(false);
-                                sh.set_status(Status::Connected { w: fw as u32, h: fh as u32, name: name.clone() });
-                            }
-                            Event::UpdateComplete(_) => unreachable!(),
+                            let result = connected.text(&cfg.auth.pass).await;
+                            let failed = result.is_err();
+                            let _ = reply.send(result.map_err(|_| anyhow::anyhow!("Password entry interrupted")));
+                            if failed { bail!("Password entry interrupted"); }
                         }
                     }
-                    repaint(sh);
                 }
-                c = rx.recv() => match c {
-                    None => return Ok(Exit::Closed),
-                    Some(Cmd::SetConfig(c)) => return Ok(Exit::NewConfig(c)),
-                    Some(Cmd::SetMode(next)) => return Ok(Exit::NewMode(next)),
-                    Some(Cmd::Pointer { x, y, buttons }) => writer.pointer(buttons, x, y).await?,
-                    Some(Cmd::Key { sym, down }) => writer.key(sym, down).await?,
-                },
+            },
+            event = connected.next_event() => {
+                let event = event?;
+                connected.acknowledge(&event).await?;
+                publish(sh, revision, event);
             }
         }
     }
-    .await;
-    reader_task.abort();
-    res
 }
 
 #[cfg(test)]
@@ -662,13 +777,16 @@ mod tests {
 
         timeout(Duration::from_secs(3), async {
             let (client, mut server) = duplex(4096);
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_tx, mut rx) = mpsc::unbounded_channel();
             let (status, _) = watch::channel(Status::Connecting);
-            let sh = Arc::new(Shared::new(tx, status));
+            let sh = Arc::new(Shared::new(status));
             let cfg = Config { host: String::new(), port: 0, auth: Auth { user: String::new(), pass: String::new() } };
             let session = tokio::spawn({
                 let sh = sh.clone();
-                async move { run_stream(&sh, &mut rx, &cfg, client, StreamMode::FullColor).await }
+                async move {
+                    let mut backend = backend::Vnc::open(client, &cfg.auth, StreamMode::FullColor).await?;
+                    run_connected(&sh, &mut rx, &cfg, 0, &mut backend).await
+                }
             });
 
             server.write_all(b"RFB 003.008\n").await.unwrap();
@@ -725,7 +843,7 @@ mod tests {
         f.blit(3, 1, 3, 3, &[9u8; 3 * 3 * 4]); // only 1x1 fits
         let p = f.take_patches().pop().unwrap();
         assert_eq!((p.x, p.y, p.w, p.h), (3, 1, 1, 1));
-        assert_eq!(p.rgba, vec![9; 4]);
+        assert_eq!(*p.rgba, vec![9; 4]);
     }
 
     #[test]
@@ -745,9 +863,9 @@ mod tests {
         frame.copy(0, 0, 1, 1, 4, 4); // clipped to 3x3 with overlapping rows
         let patch = frame.take_patches().pop().unwrap();
         assert_eq!((patch.x, patch.y, patch.w, patch.h), (1, 1, 3, 3));
-        assert_eq!(patch.rgba, [pixels[0..12].to_vec(), pixels[16..28].to_vec(), pixels[32..44].to_vec()].concat());
+        assert_eq!(*patch.rgba, [pixels[0..12].to_vec(), pixels[16..28].to_vec(), pixels[32..44].to_vec()].concat());
         frame.copy(1, 1, 0, 0, 3, 3);
-        assert_eq!(frame.region(0, 0, 3, 3), patch.rgba);
+        assert_eq!(frame.region(0, 0, 3, 3), *patch.rgba);
     }
 
     #[test]
@@ -755,7 +873,7 @@ mod tests {
     fn copyrect_benchmark() {
         use std::{hint::black_box, time::Instant};
         let mut frame = Frame::new(2560, 1600);
-        frame.px.fill(127);
+        Arc::make_mut(&mut frame.px).fill(127);
         let mut times = Vec::new();
         for _ in 0..30 {
             let start = Instant::now();
@@ -821,27 +939,27 @@ mod tests {
     fn status_is_stored_even_without_subscribers() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(Status::Connecting);
-        let sh = Arc::new(Shared::new(tx, status));
+        let sh = Arc::new(Shared::new(status));
         sh.set_status(Status::Connected { w: 1, h: 1, name: String::new() });
-        assert!(matches!(Handle(sh).status(), Status::Connected { .. }));
+        assert!(matches!(Handle(sh, tx).status(), Status::Connected { .. }));
     }
 
     #[test]
     fn reconnect_invalidates_the_previous_macs_frame_and_screenshot_coordinates() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(Status::Connected { w: 2, h: 2, name: String::new() });
-        let shared = Arc::new(Shared::new(tx, status));
+        let shared = Arc::new(Shared::new(status));
         shared.fb.lock().unwrap().resize(2, 2);
         shared.frame_ready.send_replace(true);
         *shared.shot.lock().unwrap() = Some((1, 1));
-        let h = Handle(shared.clone());
+        let h = Handle(shared.clone(), tx);
         let cfg = Config { host: "next.local".into(), port: 5900, auth: Auth { user: "user".into(), pass: String::new() } };
         h.reconnect(cfg);
         assert_eq!(h.status(), Status::Connecting);
         assert_eq!(h.size(), (0, 0));
         assert!(!*shared.frame_ready.borrow());
         assert!(shared.shot.lock().unwrap().is_none());
-        assert!(matches!(rx.try_recv().unwrap(), Cmd::SetConfig(cfg) if cfg.host == "next.local"));
+        assert!(matches!(rx.try_recv().unwrap(), Cmd::Control(Control::Config(cfg)) if cfg.host == "next.local"));
     }
 
     #[test]

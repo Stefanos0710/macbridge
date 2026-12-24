@@ -15,7 +15,8 @@ pub struct Auth {
 }
 
 /// Fast prioritizes lower-bandwidth, lower-complexity screen updates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StreamMode {
     Fast,
     Ultra,
@@ -53,13 +54,13 @@ impl StreamMode {
         match self {
             Self::Fast | Self::Ultra => {
                 let mut rgba = Vec::with_capacity(bytes.len() * 2);
-                for pixel in bytes.chunks_exact(2) {
+                for pixel in bytes.as_chunks::<2>().0.iter() {
                     rgba.extend(self.pixel(pixel));
                 }
                 rgba
             }
             Self::FullColor => {
-                for pixel in bytes.chunks_exact_mut(4) {
+                for pixel in bytes.as_chunks_mut::<4>().0.iter_mut() {
                     pixel.swap(0, 2);
                     pixel[3] = 255;
                 }
@@ -136,8 +137,8 @@ fn vnc_response(challenge: &[u8; 16], pass: &str) -> [u8; 16] {
     }
     let des = Des::new(&key.into());
     let mut out = *challenge;
-    for chunk in out.chunks_exact_mut(8) {
-        let mut blk: [u8; 8] = chunk.try_into().unwrap();
+    for chunk in out.as_chunks_mut::<8>().0.iter_mut() {
+        let mut blk = *chunk;
         des.encrypt_block((&mut blk).into());
         chunk.copy_from_slice(&blk);
     }
@@ -172,8 +173,8 @@ async fn ard_auth<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, a: &Auth) -> Res
         cred[off + n] = 0;
     }
     let aes = Aes128::new(&key.into());
-    for chunk in cred.chunks_exact_mut(16) {
-        let mut blk: [u8; 16] = chunk.try_into().unwrap();
+    for chunk in cred.as_chunks_mut::<16>().0.iter_mut() {
+        let mut blk = *chunk;
         aes.encrypt_block((&mut blk).into());
         chunk.copy_from_slice(&blk);
     }
@@ -264,6 +265,9 @@ where
     } else {
         bail!("no supported security type, server offers {types:?}");
     };
+    if pick != 1 && auth.pass.is_empty() {
+        return Err(AuthFailed("VNC requires a saved Mac password".into()).into());
+    }
     s.write_u8(pick).await?;
     match pick {
         2 => {
@@ -274,11 +278,9 @@ where
         30 => ard_auth(&mut s, auth).await?,
         _ => {}
     }
-    if pick != 1 || v8 {
-        if s.read_u32().await? != 0 {
-            let why = if v8 { read_string(&mut s).await? } else { String::new() };
-            return Err(AuthFailed(why).into());
-        }
+    if (pick != 1 || v8) && s.read_u32().await? != 0 {
+        let why = if v8 { read_string(&mut s).await? } else { String::new() };
+        return Err(AuthFailed(why).into());
     }
 
     s.write_u8(1).await?; // ClientInit: shared
@@ -612,7 +614,7 @@ fn fill_tile_run(tile: &mut [u8], stride: usize, width: usize, mut start: usize,
         let (row, col) = (start / width, start % width);
         let count = len.min(width - col);
         let offset = row * stride + col * 4;
-        for dst in tile[offset..offset + count * 4].chunks_exact_mut(4) {
+        for dst in tile[offset..offset + count * 4].as_chunks_mut::<4>().0.iter_mut() {
             dst.copy_from_slice(&pixel);
         }
         start += count;
@@ -637,7 +639,7 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize, mode: StreamMode) -> Result<
                 0 => {
                     let pixels = c.take(n * bpp)?;
                     for (dst_row, src_row) in tile.chunks_mut(stride).take(th).zip(pixels.chunks_exact(tw * bpp)) {
-                        for (dst, src) in dst_row[..tw * 4].chunks_exact_mut(4).zip(src_row.chunks_exact(bpp)) {
+                        for (dst, src) in dst_row[..tw * 4].as_chunks_mut::<4>().0.iter_mut().zip(src_row.chunks_exact(bpp)) {
                             dst.copy_from_slice(&mode.pixel(src));
                         }
                     }
@@ -645,7 +647,7 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize, mode: StreamMode) -> Result<
                 1 => {
                     let p = c.cpixel(mode)?;
                     for row in tile.chunks_mut(stride).take(th) {
-                        for dst in row[..tw * 4].chunks_exact_mut(4) {
+                        for dst in row[..tw * 4].as_chunks_mut::<4>().0.iter_mut() {
                             dst.copy_from_slice(&p);
                         }
                     }
@@ -659,7 +661,7 @@ pub fn zrle_decode(data: &[u8], w: usize, h: usize, mode: StreamMode) -> Result<
                     };
                     for row in tile.chunks_mut(stride).take(th) {
                         let bytes = c.take((tw * bits).div_ceil(8))?;
-                        for (col, dst) in row[..tw * 4].chunks_exact_mut(4).enumerate() {
+                        for (col, dst) in row[..tw * 4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
                             let bp = col * bits;
                             let idx = (bytes[bp / 8] >> (8 - bits - bp % 8)) & ((1 << bits) - 1);
                             dst.copy_from_slice(pal.get(idx as usize).context("bad palette index")?);
@@ -899,8 +901,8 @@ mod tests {
             let shared = left_pad(BigUint::from_bytes_be(&cpub).modpow(&sk, &p).to_bytes_be(), 8);
             let key: [u8; 16] = Md5::digest(&shared).into();
             let aes = Aes128::new(&key.into());
-            for ch in cred.chunks_exact_mut(16) {
-                let mut blk: [u8; 16] = ch.try_into().unwrap();
+            for ch in cred.as_chunks_mut::<16>().0.iter_mut() {
+                let mut blk = *ch;
                 aes.decrypt_block((&mut blk).into());
                 ch.copy_from_slice(&blk);
             }

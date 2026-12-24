@@ -136,6 +136,9 @@ impl Ssh {
     }
 
     async fn connect_to(host: &str, user: &str, pass: &str) -> Result<Handle<Hnd>> {
+        if pass.is_empty() {
+            bail!("SSH requires a saved Mac password. Open Connections to add it.");
+        }
         let cfg = Arc::new(client::Config::default());
         let mut h = timeout(Duration::from_secs(10), client::connect(cfg, (host, 22), Hnd))
             .await
@@ -154,11 +157,10 @@ impl Ssh {
         if g.as_ref().is_some_and(|cached| cached.revision != login.revision) {
             *g = None;
         }
-        if let Some(cached) = g.as_ref() {
-            if let Ok(c) = cached.handle.channel_open_session().await {
-                self.ensure_current(login.revision)?;
-                return Ok(c);
-            }
+        if let Some(cached) = g.as_ref()
+            && let Ok(c) = cached.handle.channel_open_session().await {
+            self.ensure_current(login.revision)?;
+            return Ok(c);
         }
         let h = Self::connect_to(&login.host, &login.user, &login.pass).await?;
         let c = h.channel_open_session().await?;

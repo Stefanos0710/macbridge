@@ -1,5 +1,5 @@
 //! MCP server (streamable HTTP, localhost only, bearer token). Two tool groups:
-//! screen (screenshot + mouse + keyboard over VNC) and terminal (ssh_exec).
+//! screen (screenshot + mouse + keyboard) and terminal (ssh_exec).
 
 use crate::session::Handle;
 use crate::ssh::Ssh;
@@ -188,11 +188,11 @@ impl Bridge {
         }
     }
 
-    #[tool(description = "Enter the current Mac profile's saved login password into the focused password field. First verify on the screenshot that a masked password field is focused. Never use this in a visible text field or an untrusted app. Takes no arguments, returns only status, and does not submit the form.")]
+    #[tool(description = "Enter the current Mac profile's saved password into a focused, masked password field. Verify the trusted app and field first. Never use this in a visible text field. Takes no arguments and does not submit the form.")]
     async fn use_password(&self) -> Result<CallToolResult, ErrorData> {
         match self.screen.use_password().await {
-            Ok(()) => ok("Password entered"),
-            Err(e) => fail(e),
+            Ok(()) => ok("Password input sent"),
+            Err(error) => fail(error),
         }
     }
 

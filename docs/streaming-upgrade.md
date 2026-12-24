@@ -3,8 +3,8 @@
 ## Implementation plan
 
 - [x] Inspect the existing VNC actor, egui renderer, SSH, MCP, profile storage and tests. Preserve the existing working tree on its original branch.
-- [ ] Move protocol-specific transport and flow control behind a common desktop session interface. Verify existing RFB behavior.
-- [ ] Integrate Sunshine pairing, authenticated launch, video and input through the official Moonlight core. Build and verify the native component independently.
+- [x] Move protocol-specific transport and flow control behind a common desktop session interface. Verify existing RFB behavior.
+- [x] Integrate Sunshine pairing, authenticated launch, video and input through the official Moonlight core. Build and verify the native component independently.
 - [ ] Add persisted backend selection, fallback/reconnection and streaming settings with clear diagnostics.
 - [ ] Test malformed data, synthetic frames, input translation, session changes, cancellations, fallback and native decoding.
 - [ ] Document setup, licensing, limitations and the physical hardware test procedure. Commit and push the verified changes.

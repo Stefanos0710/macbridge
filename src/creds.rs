@@ -3,6 +3,7 @@
 
 use crate::rfb::Auth;
 use crate::session::Config;
+use crate::streaming::{ConnectionMode, Settings};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -32,6 +33,8 @@ pub struct Connections {
     pub active: Saved,
     #[serde(default)]
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub streaming: Settings,
 }
 
 impl Connections {
@@ -72,6 +75,7 @@ fn account(s: &Saved) -> String {
 
 fn decode_connections(bytes: &[u8]) -> Result<Connections> {
     let mut connections: Connections = serde_json::from_slice(bytes)?;
+    connections.streaming = connections.streaming.normalized();
     // Older versions saved only the active host/user/port. Include it in the profile list.
     let active = connections.active.clone();
     connections.upsert(&active, None, false);
@@ -109,11 +113,22 @@ fn write_connections(path: &Path, connections: &Connections) -> Result<()> {
 /// Save or update a profile. No password is written unless the caller supplies one.
 /// The first saved connection is the startup default; subsequent saves only change it when activated.
 pub fn save_profile(s: &Saved, name: Option<&str>, pass: Option<&str>, activate: bool) -> Result<Connections> {
+    save_profile_with_settings(s, name, pass, activate, None)
+}
+
+pub fn save_profile_with_settings(
+    s: &Saved, name: Option<&str>, pass: Option<&str>, activate: bool, streaming: Option<Settings>,
+) -> Result<Connections> {
     let path = config_path()?;
     fs::create_dir_all(path.parent().unwrap())?;
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
     lock.lock()?;
-    let mut connections = read_connections(&path)?.unwrap_or_else(|| Connections { active: s.clone(), profiles: vec![] });
+    let mut connections = read_connections(&path)?.unwrap_or_else(|| Connections {
+        active: s.clone(), profiles: vec![], streaming: Settings::default(),
+    });
+    if let Some(settings) = streaming {
+        connections.streaming = settings.normalized();
+    }
     if let Some(pass) = pass {
         keyring::Entry::new(SERVICE, &account(s))?.set_password(pass)?;
     }
@@ -131,6 +146,21 @@ pub fn profile_config(s: &Saved) -> Result<Config> {
     let pass = keyring::Entry::new(SERVICE, &account(s))?.get_password()
         .context("No saved password for this connection. Enter your Mac password.")?;
     Ok(to_config(s, &pass))
+}
+
+/// Sunshine pairing has its own identity. A profile can stream without a Mac
+/// password, but SSH and authenticated VNC still require a saved login.
+pub fn desktop_config(s: &Saved, settings: Settings) -> Result<Config> {
+    match keyring::Entry::new(SERVICE, &account(s))?.get_password() {
+        Ok(pass) => Ok(to_config(s, &pass)),
+        Err(keyring::Error::NoEntry) if settings.mode != ConnectionMode::Vnc => Ok(to_config(s, "")),
+        Err(error) => Err(error).context("No saved password for this connection. Enter your Mac password."),
+    }
+}
+
+pub fn load_desktop() -> Result<(Config, Settings)> {
+    let connections = connections()?.context("No saved connection. Run macbridge setup first.")?;
+    Ok((desktop_config(&connections.active, connections.streaming)?, connections.streaming))
 }
 
 /// Saved connection settings plus password, if setup was done before.
@@ -187,6 +217,7 @@ mod tests {
         let legacy = saved("100.1.2.3");
         let store = decode_connections(&serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert_eq!(store.active, legacy);
+        assert_eq!(store.streaming, Settings::default());
         assert_eq!(store.profiles, vec![Profile { name: legacy.host.clone(), connection: legacy }]);
     }
 
@@ -202,6 +233,7 @@ mod tests {
         assert_eq!(store.profiles.len(), 2);
 
         store.upsert(&second, None, true);
+        store.streaming = Settings { mode: ConnectionMode::Moonlight, fps: 90, ..Settings::default() };
         assert_eq!(store.active_profile().name, "Personal Mac");
         assert_eq!(store.profiles[0].name, "Work Mac");
         let json = serde_json::to_vec(&store).unwrap();

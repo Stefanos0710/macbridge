@@ -11,6 +11,7 @@ mod creds;
 mod keys;
 #[allow(dead_code)]
 mod mcp;
+mod moonlight;
 mod power;
 #[allow(dead_code)]
 mod rfb;
@@ -27,7 +28,7 @@ use clap::{Parser, Subcommand};
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "macbridge", about = "VNC viewer + MCP server for a remote Mac")]
+#[command(name = "macbridge", about = "Remote desktop + MCP server for a Mac")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -51,6 +52,9 @@ enum Cmd {
     Serve {
         #[arg(long, default_value_t = mcp::DEFAULT_PORT)]
         port: u16,
+        /// Explicitly print the client registration command, including the bearer token.
+        #[arg(long)]
+        print_command: bool,
     },
     /// Long-running Claude Code on the Mac (detached in `screen`).
     Agent {
@@ -132,12 +136,13 @@ async fn main() -> Result<()> {
             creds::save(&creds::Saved { host, port, user }, &pass)?;
             println!("saved; run `macbridge probe` to test");
         }
-        Some(Cmd::Serve { port }) => {
-            let cfg = creds::load().context("no saved login, run `macbridge setup` first")?;
+        Some(Cmd::Serve { port, print_command }) => {
+            let (cfg, settings) = creds::load_desktop()?;
             let token = creds::mcp_token()?;
             let ssh = ssh::Ssh::new(&cfg);
-            let screen = session::Handle::spawn(cfg);
-            println!("MCP on http://127.0.0.1:{port}/mcp\nadd it to Claude Code with:\n  {}", mcp::client_command(port, &token));
+            let screen = session::Handle::spawn_headless(cfg, settings);
+            println!("MCP on http://127.0.0.1:{port}/mcp");
+            if print_command { println!("{}", mcp::client_command(port, &token)); }
             mcp::serve(screen, ssh, port, token).await?;
         }
         Some(Cmd::Agent { action }) => {
@@ -162,12 +167,15 @@ async fn main() -> Result<()> {
             print!("{}", r.render());
         }
         Some(Cmd::Probe { out, max_width, password_env }) => {
-            let cfg = match password_env {
-                Some(name) => creds::load_with_password(&std::env::var(name).context("probe password environment variable missing")?)?,
-                None => creds::load().context("no saved login, run `macbridge setup` first")?,
+            let (cfg, settings) = match password_env {
+                Some(name) => {
+                    let cfg = creds::load_with_password(&std::env::var(name).context("probe password environment variable missing")?)?;
+                    (cfg, streaming::Settings { mode: streaming::ConnectionMode::Vnc, ..Default::default() })
+                }
+                None => creds::load_desktop()?,
             };
             let start = std::time::Instant::now();
-            let h = session::Handle::spawn(cfg);
+            let h = session::Handle::spawn_headless(cfg, settings);
             if let Err(e) = h.wait_connected(Duration::from_secs(25)).await {
                 bail!("{e:#}");
             }

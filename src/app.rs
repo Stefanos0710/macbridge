@@ -6,10 +6,11 @@ use crate::rfb::StreamMode;
 use crate::scale::{self, Mode};
 use crate::session::{Config, Handle, Status};
 use crate::ssh::Ssh;
+use crate::streaming::{BackendKind, Codec, ConnectionMode, Resolution, Settings};
 use crate::{brand, creds, keys, mcp};
 use eframe::egui::{self, Color32, Key, PointerButton, RichText, Sense, TextureHandle, TextureOptions};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ACCENT: Color32 = Color32::from_rgb(91, 225, 198);
 const BASE: Color32 = Color32::from_rgb(12, 19, 25);
@@ -34,6 +35,7 @@ struct Live {
 
 #[derive(Default)]
 struct Form {
+    mode: ConnectionMode,
     name: String,
     host: String,
     port: String,
@@ -99,6 +101,13 @@ pub struct App {
     mode: Mode,
     fullscreen: bool,
     stream_mode: StreamMode,
+    streaming: Settings,
+    draft: Settings,
+    settings_error: String,
+    screen_revision: u64,
+    upload_count: u32,
+    upload_fps: Option<f64>,
+    upload_start: Instant,
     side: bool,
     prompt: String,
     skip_perms: bool,
@@ -135,6 +144,13 @@ impl App {
             mode: Mode::Fit,
             fullscreen: false,
             stream_mode: StreamMode::default(),
+            streaming: Settings::default(),
+            draft: Settings::default(),
+            settings_error: String::new(),
+            screen_revision: 0,
+            upload_count: 0,
+            upload_fps: None,
+            upload_start: Instant::now(),
             side: true,
             prompt: String::new(),
             skip_perms: true,
@@ -151,9 +167,13 @@ impl App {
         match creds::connections() {
             Ok(Some(connections)) => {
                 let active = connections.active_profile();
+                app.streaming = connections.streaming;
+                app.stream_mode = app.streaming.vnc_mode;
+                app.draft = app.streaming;
                 app.profiles = connections.profiles;
                 app.form = Form::from_profile(&active);
-                if let Ok(cfg) = creds::profile_config(&active.connection) {
+                app.form.mode = app.streaming.mode;
+                if let Ok(cfg) = creds::desktop_config(&active.connection, app.streaming) {
                     app.active_profile = Some(active);
                     app.start(cfg, &cc.egui_ctx);
                 }
@@ -167,7 +187,7 @@ impl App {
     fn start(&mut self, cfg: Config, ctx: &egui::Context) {
         let _guard = self.rt.enter();
         let ssh = Ssh::new(&cfg);
-        let screen = Handle::spawn(cfg);
+        let screen = Handle::spawn_with_settings(cfg, self.streaming);
         let ctx2 = ctx.clone();
         screen.set_repaint(move || ctx2.request_repaint());
         let agent = Agent::new(ssh.clone());
@@ -198,10 +218,11 @@ impl App {
             return;
         }
         let supplied_pass = (!f.pass.is_empty()).then_some(f.pass.as_str());
+        let settings = Settings { mode: f.mode, ..self.streaming };
         let cfg = if connect {
             let config = match supplied_pass {
                 Some(pass) => Ok(creds::to_config(&saved, pass)),
-                None => creds::profile_config(&saved),
+                None => creds::desktop_config(&saved, settings),
             };
             match config {
                 Ok(cfg) => Some(cfg),
@@ -213,7 +234,9 @@ impl App {
         } else {
             None
         };
-        let connections = match creds::save_profile(&saved, Some(&f.name), supplied_pass, connect) {
+        let connections = match creds::save_profile_with_settings(
+            &saved, Some(&f.name), supplied_pass, connect, connect.then_some(settings),
+        ) {
             Ok(connections) => connections,
             Err(error) => {
                 self.form.error = format!("Could not save connection: {error:#}");
@@ -223,7 +246,10 @@ impl App {
         self.profiles = connections.profiles;
         let profile = self.profiles.iter().find(|p| p.connection == saved).unwrap().clone();
         self.form = Form::from_profile(&profile);
+        self.form.mode = settings.mode;
         if let Some(cfg) = cfg {
+            self.streaming = settings;
+            self.draft = settings;
             self.active_profile = Some(profile);
             self.connect(cfg, ctx);
             self.changing_login = false;
@@ -240,7 +266,7 @@ impl App {
             Some(l) => {
                 l.poll.abort();
                 l.ssh.update(&cfg);
-                l.screen.reconnect(cfg);
+                l.screen.reconfigure(cfg, self.streaming);
                 self.tex = None;
                 self.tex_size = (0, 0);
                 self.last_ptr = None;
@@ -281,7 +307,8 @@ impl App {
                     }
                 }
             });
-        if let Some(form) = choice {
+        if let Some(mut form) = choice {
+            form.mode = self.form.mode;
             self.form = form;
         }
     }
@@ -310,11 +337,13 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut self.form.name).hint_text("e.g. MacBook Pro").desired_width(f32::INFINITY));
                         ui.label("Mac address");
                         ui.add(egui::TextEdit::singleline(&mut self.form.host).hint_text("100.x.y.z or hostname").desired_width(f32::INFINITY));
-                        ui.label("Screen Sharing port");
+                        ui.label("Connection mode");
+                        mode_picker(ui, &mut self.form.mode);
+                        ui.label("VNC / Screen Sharing port");
                         ui.add(egui::TextEdit::singleline(&mut self.form.port).desired_width(f32::INFINITY));
                         ui.label("Mac username");
                         ui.add(egui::TextEdit::singleline(&mut self.form.user).hint_text("Username").desired_width(f32::INFINITY));
-                        ui.label("Password");
+                        ui.label("Mac password for VNC and SSH");
                         let response = ui.add(egui::TextEdit::singleline(&mut self.form.pass).password(true).hint_text("Leave blank to reuse saved password").desired_width(f32::INFINITY));
                         submit = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.add_space(8.0);
@@ -340,6 +369,7 @@ impl App {
                     if self.live.is_some() && ui.button("Cancel").clicked() {
                         if let Some(profile) = &self.active_profile {
                             self.form = Form::from_profile(profile);
+                            self.form.mode = self.streaming.mode;
                         }
                         self.changing_login = false;
                     }
@@ -359,7 +389,7 @@ impl App {
         }).response
     }
 
-    fn connection_status(ui: &mut egui::Ui, st: &Status) {
+    fn connection_status(ui: &mut egui::Ui, st: &Status, auto_reconnect: bool) {
         match st {
             Status::Connected { w, h, .. } => {
                 Self::status_chip(ui, OK, "Connected");
@@ -368,11 +398,11 @@ impl App {
             Status::Connecting => { Self::status_chip(ui, WARN, "Connecting"); }
             Status::Pairing { pin } => {
                 Self::status_chip(ui, WARN, "Pair Sunshine");
-                ui.label(format!("PIN {pin}"));
+                ui.label(format!("Enter {pin} on the Sunshine PIN page on your Mac"));
             }
             Status::Idle => { Self::status_chip(ui, WARN, "Disconnected"); }
             Status::Disconnected(message) => {
-                Self::status_chip(ui, WARN, "Reconnecting").on_hover_text(message);
+                Self::status_chip(ui, WARN, if auto_reconnect { "Reconnecting" } else { "Disconnected" }).on_hover_text(message);
                 ui.label(RichText::new(message).color(WARN).small());
             }
             Status::AuthFailed(message) => {
@@ -388,7 +418,13 @@ impl App {
             ui.label(RichText::new("macbridge").size(19.0).strong());
             ui.separator();
             if let Some(live) = &self.live {
-                Self::connection_status(ui, &live.screen.status());
+                let status = live.screen.status();
+                Self::connection_status(ui, &status, self.streaming.automatic_reconnect);
+                if matches!(status, Status::Idle | Status::AuthFailed(_) | Status::Disconnected(_)) {
+                    if ui.button("Reconnect").clicked() { live.screen.resume(); }
+                } else if ui.button("Disconnect").clicked() {
+                    live.screen.disconnect();
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Connections").on_hover_text("Save, select or change Mac connections").clicked() {
@@ -397,6 +433,7 @@ impl App {
                     }
                     if let Some(profile) = &self.active_profile {
                         self.form = Form::from_profile(profile);
+                        self.form.mode = self.streaming.mode;
                     }
                     self.changing_login = true;
                 }
@@ -631,32 +668,84 @@ impl App {
                     self.set_fullscreen(ui.ctx(), true);
                 }
                 ui.menu_button("Settings", |ui| {
+                    ui.set_min_width(260.0);
+                    streaming_settings(ui, &mut self.draft);
+                    if ui.add_enabled(self.draft != self.streaming, egui::Button::new("Apply & reconnect")).clicked()
+                        && let Some(profile) = &self.active_profile {
+                        match creds::save_profile_with_settings(&profile.connection, None, None, false, Some(self.draft)) {
+                            Ok(connections) => {
+                                self.streaming = connections.streaming;
+                                self.draft = self.streaming;
+                                self.settings_error.clear();
+                                if let Some(live) = &self.live { live.screen.set_settings(self.streaming); }
+                                ui.close();
+                            }
+                            Err(error) => self.settings_error = format!("Could not save settings: {error:#}"),
+                        }
+                    }
+                    if !self.settings_error.is_empty() { ui.colored_label(BAD, &self.settings_error); }
+                    ui.separator();
                     ui.label("Scroll sensitivity (lower is faster)");
                     ui.add(egui::Slider::new(&mut self.scroll_points_per_tick, 2.0..=30.0).text("points per tick"));
                     ui.checkbox(&mut self.reverse_scroll, "Reverse direction");
                 });
                 ui.selectable_value(&mut self.mode, Mode::Actual, "1:1").on_hover_text("One remote pixel per physical display pixel");
                 ui.selectable_value(&mut self.mode, Mode::Fit, "Fit").on_hover_text("Fit the whole Mac screen into this window");
+                let metrics = self.live.as_ref().map(|live| live.screen.stream_metrics());
+                let vnc = metrics.as_ref().is_some_and(|m| m.backend == Some(BackendKind::Vnc));
                 let previous = self.stream_mode;
-                egui::ComboBox::from_id_salt("stream_mode")
-                    .selected_text(match self.stream_mode { StreamMode::Fast => "Fast stream", StreamMode::FullColor => "Full color", StreamMode::Ultra => "Ultra" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.stream_mode, StreamMode::Fast, "Fast stream (16-bit)")
-                            .on_hover_text("Lower bandwidth and prefer simpler compression");
-                        ui.selectable_value(&mut self.stream_mode, StreamMode::FullColor, "Full color (24-bit)")
-                            .on_hover_text("Preserve full color depth and prefer ZRLE compression");
-                        ui.selectable_value(&mut self.stream_mode, StreamMode::Ultra, "Ultra (RGB565 raw)")
-                            .on_hover_text("Raw RGB565 updates can use high bandwidth; intended for fast links");
-                    });
+                if vnc {
+                    egui::ComboBox::from_id_salt("stream_mode")
+                        .selected_text(match self.stream_mode { StreamMode::Fast => "Fast stream", StreamMode::FullColor => "Full color", StreamMode::Ultra => "Ultra" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.stream_mode, StreamMode::Fast, "Fast stream (16-bit)")
+                                .on_hover_text("Lower bandwidth and prefer simpler compression");
+                            ui.selectable_value(&mut self.stream_mode, StreamMode::FullColor, "Full color (24-bit)")
+                                .on_hover_text("Preserve full color depth and prefer ZRLE compression");
+                            ui.selectable_value(&mut self.stream_mode, StreamMode::Ultra, "Ultra (RGB565 raw)")
+                                .on_hover_text("Raw RGB565 updates can use high bandwidth; intended for fast links");
+                        });
+                }
                 if let Some(live) = &self.live {
                     if previous != self.stream_mode {
-                        live.screen.set_stream_mode(self.stream_mode);
+                        let settings = Settings { vnc_mode: self.stream_mode, ..self.streaming };
+                        if let Some(profile) = &self.active_profile {
+                            match creds::save_profile_with_settings(&profile.connection, None, None, false, Some(settings)) {
+                                Ok(_) => {
+                                    self.streaming = settings;
+                                    self.draft.vnc_mode = self.stream_mode;
+                                    self.settings_error.clear();
+                                    live.screen.set_stream_mode(self.stream_mode);
+                                }
+                                Err(error) => {
+                                    self.stream_mode = previous;
+                                    self.settings_error = format!("Could not save settings: {error:#}");
+                                }
+                            }
+                        }
                     }
-                    if matches!(live.screen.status(), Status::Connected { .. }) {
-                        let metrics = live.screen.stream_metrics();
-                        let receive_time = metrics.receive_ms.map(|ms| format!("{ms:.0} ms receiving/decoding per update")).unwrap_or_else(|| "No active updates".into());
-                        ui.label(RichText::new(format!("{} upd/s · {:.1} Mb/s", metrics.updates_per_second, metrics.megabits_per_second)).small().weak())
-                            .on_hover_text(format!("{} · {receive_time}\nReceived framebuffer updates per second; drops to zero when the screen is idle", metrics.encoding.unwrap_or("Waiting for image data")));
+                    if let Some(metrics) = metrics && matches!(live.screen.status(), Status::Connected { .. }) {
+                        if let Some(video) = &metrics.video {
+                            let rtt = video.rtt_ms.map_or("Unavailable".into(), |ms| format!("{ms} ms"));
+                            let decode = video.decode_ms.map_or("Unavailable".into(), |ms| format!("{ms:.1} ms"));
+                            let quality = match video.poor_connection {
+                                Some(true) => "Poor", Some(false) => "Good", None => "Unavailable",
+                            };
+                            let fps = self.upload_fps.map_or("—".into(), |fps| format!("{fps:.0}"));
+                            let decoder = if video.hardware { "D3D11VA" } else { "Software" };
+                            ui.label(RichText::new(format!("Moonlight · {fps} fps · {:.1} Mb/s", video.bitrate_mbps)).small().weak())
+                                .on_hover_text(format!(
+                                    "Texture uploads/s (not display refresh)\nDecoded {:.1} fps · {decoder}\nEncoded video payload rate\nEstimated RTT {rtt}\nDecode + conversion {decode}\nDropped before upload {}\nConnection quality {quality}",
+                                    video.decoded_fps, video.dropped_frames,
+                                ));
+                        } else if vnc {
+                            let receive_time = metrics.receive_ms.map(|ms| format!("{ms:.0} ms receiving/decoding per update")).unwrap_or_else(|| "No active updates".into());
+                            let fallback = metrics.fallback.map(|reason| format!("\nMoonlight fallback: {reason}")).unwrap_or_default();
+                            ui.label(RichText::new(format!("VNC · {} upd/s · {:.1} Mb/s", metrics.updates_per_second, metrics.megabits_per_second)).small().weak())
+                                .on_hover_text(format!("{} · {receive_time}\nReceived framebuffer updates per second; drops to zero when the screen is idle{fallback}", metrics.encoding.unwrap_or("Waiting for image data")));
+                        } else if let Some(backend) = metrics.backend {
+                            ui.label(backend.label());
+                        }
                         ui.ctx().request_repaint_after(Duration::from_secs(1));
                     }
                 }
@@ -680,9 +769,28 @@ impl App {
     fn screen_view(&mut self, ui: &mut egui::Ui) {
         let Some(live) = &self.live else { return };
         let screen = live.screen.clone();
+        let revision = screen.revision();
+        if revision != self.screen_revision {
+            self.screen_revision = revision;
+            self.tex = None;
+            self.tex_size = (0, 0);
+            self.mods = egui::Modifiers::NONE;
+            self.last_ptr = None;
+            self.upload_count = 0;
+            self.upload_fps = None;
+            self.upload_start = Instant::now();
+        }
 
         // Upload only changed regions. All decoded pixels are opaque or transparent black.
-        for p in screen.take_patches() {
+        let patches = screen.take_patches();
+        if !patches.is_empty() { self.upload_count += 1; }
+        let elapsed = self.upload_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            self.upload_fps = Some(f64::from(self.upload_count) / elapsed.as_secs_f64());
+            self.upload_start = Instant::now();
+            self.upload_count = 0;
+        }
+        for p in patches {
             let img = egui::ColorImage::from_rgba_premultiplied([p.w, p.h], &p.rgba);
             let opts = TextureOptions::LINEAR;
             if self.tex.is_none() || self.tex_size != p.fb_size {
@@ -691,7 +799,11 @@ impl App {
                     self.tex_size = p.fb_size;
                 }
             } else if let Some(t) = &mut self.tex {
-                t.set_partial([p.x, p.y], img, opts);
+                if (p.w, p.h) == p.fb_size {
+                    t.set(img, opts);
+                } else {
+                    t.set_partial([p.x, p.y], img, opts);
+                }
             }
         }
 
@@ -710,8 +822,9 @@ impl App {
             _ => {
                 let status = screen.status();
                 let (title, detail, color) = match &status {
-                    Status::AuthFailed(_) => ("Login failed", "Open Connections to update your credentials.", BAD),
-                    Status::Disconnected(_) => ("Waiting for your Mac", "macbridge will reconnect automatically.", WARN),
+                    Status::AuthFailed(_) => ("Login failed", "Check credentials or Sunshine pairing in Connections.", BAD),
+                    Status::Disconnected(_) if self.streaming.automatic_reconnect => ("Waiting for your Mac", "macbridge will reconnect automatically.", WARN),
+                    Status::Disconnected(_) => ("Disconnected", "Reconnect from the toolbar.", WARN),
                     Status::Pairing { pin } => ("Pair Sunshine", pin.as_str(), WARN),
                     Status::Idle => ("Disconnected", "Reconnect from the toolbar.", WARN),
                     _ => ("Connecting to your Mac", "Preparing the remote desktop…", ACCENT),
@@ -755,20 +868,19 @@ impl App {
         });
         if let Some(p) = pos {
             let rel = (p.x - rect.min.x, p.y - rect.min.y);
-            if resp.hovered() || self.last_ptr.is_some_and(|l| l.2 != 0) {
-                if let Some((x, y)) = scale::to_fb(rel, r, fb) {
-                    if self.last_ptr != Some((x, y, down)) {
+            if (resp.hovered() || self.last_ptr.is_some_and(|l| l.2 != 0))
+                && let Some((x, y)) = scale::to_fb(rel, r, fb) {
+                if self.last_ptr != Some((x, y, down)) {
+                    screen.pointer(x, y, down);
+                    self.last_ptr = Some((x, y, down));
+                }
+                if resp.hovered() && wheel != 0.0 {
+                    self.scroll_acc += if self.reverse_scroll { -wheel } else { wheel };
+                    while self.scroll_acc.abs() >= self.scroll_points_per_tick {
+                        let bit = if self.scroll_acc > 0.0 { 0x08 } else { 0x10 };
+                        screen.pointer(x, y, down | bit);
                         screen.pointer(x, y, down);
-                        self.last_ptr = Some((x, y, down));
-                    }
-                    if resp.hovered() && wheel != 0.0 {
-                        self.scroll_acc += if self.reverse_scroll { -wheel } else { wheel };
-                        while self.scroll_acc.abs() >= self.scroll_points_per_tick {
-                            let bit = if self.scroll_acc > 0.0 { 0x08 } else { 0x10 };
-                            screen.pointer(x, y, down | bit);
-                            screen.pointer(x, y, down);
-                            self.scroll_acc -= self.scroll_points_per_tick * self.scroll_acc.signum();
-                        }
+                        self.scroll_acc -= self.scroll_points_per_tick * self.scroll_acc.signum();
                     }
                 }
             }
@@ -815,6 +927,54 @@ impl App {
         }
         self.mods = now;
     }
+}
+
+fn mode_picker(ui: &mut egui::Ui, mode: &mut ConnectionMode) {
+    egui::ComboBox::from_id_salt("connection-mode")
+        .selected_text(mode.label())
+        .show_ui(ui, |ui| {
+            for value in [ConnectionMode::Auto, ConnectionMode::Moonlight, ConnectionMode::Vnc] {
+                ui.selectable_value(mode, value, value.label());
+            }
+        });
+}
+
+fn streaming_settings(ui: &mut egui::Ui, settings: &mut Settings) {
+    mode_picker(ui, &mut settings.mode);
+    ui.checkbox(&mut settings.automatic_reconnect, "Automatically reconnect");
+    if settings.mode == ConnectionMode::Vnc { return; }
+    if settings.mode == ConnectionMode::Auto {
+        ui.checkbox(&mut settings.automatic_fallback, "Fall back to VNC");
+        ui.label("For first-time pairing, select Sunshine / Moonlight.");
+    }
+    ui.horizontal(|ui| {
+        ui.label("Resolution");
+        egui::ComboBox::from_id_salt("resolution").selected_text(settings.resolution.label()).show_ui(ui, |ui| {
+            for value in [Resolution::Hd, Resolution::FullHd, Resolution::Qhd, Resolution::Uhd] {
+                ui.selectable_value(&mut settings.resolution, value, value.label());
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Frame rate");
+        egui::ComboBox::from_id_salt("fps").selected_text(format!("{} fps", settings.fps)).show_ui(ui, |ui| {
+            for fps in [30, 60, 90, 120] { ui.selectable_value(&mut settings.fps, fps, format!("{fps} fps")); }
+        });
+    });
+    ui.add(egui::Slider::new(&mut settings.bitrate_mbps, 2..=150).text("Mb/s"));
+    ui.horizontal(|ui| {
+        ui.label("Codec");
+        ui.selectable_value(&mut settings.codec, Codec::H264, "H.264");
+        ui.selectable_value(&mut settings.codec, Codec::Hevc, "HEVC");
+    });
+    ui.checkbox(&mut settings.hardware_decode, "Prefer hardware decoding");
+    ui.add_enabled(settings.automatic_reconnect, egui::Checkbox::new(
+        &mut settings.adaptive_bitrate, "Reduce bitrate on poor links",
+    )).on_hover_text("Reconnect at a lower bitrate after eight poor-quality reports.");
+    ui.horizontal(|ui| {
+        ui.label("Sunshine HTTP port");
+        ui.add(egui::DragValue::new(&mut settings.sunshine_port).range(6..=65535));
+    });
 }
 
 async fn poll_agent(agent: Arc<Agent>, bg: Arc<Mutex<Bg>>, ctx: egui::Context) {
@@ -940,6 +1100,13 @@ fn style(ctx: &egui::Context) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        if let Some(live) = &self.live {
+            live.poll.abort();
+            self.rt.block_on(live.screen.shutdown());
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.live.is_some() && ui.input(|input| input.key_pressed(Key::F11)) {
             self.set_fullscreen(ui.ctx(), !self.fullscreen);

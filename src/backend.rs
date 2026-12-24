@@ -23,12 +23,39 @@ pub struct VideoStats {
 }
 
 pub enum Event {
-    Connected { w: u16, h: u16, name: String },
-    Patch { x: u16, y: u16, w: u16, h: u16, rgba: Vec<u8> },
-    Copy { sx: u16, sy: u16, x: u16, y: u16, w: u16, h: u16 },
-    Resize { w: u16, h: u16 },
-    UpdateComplete { stats: UpdateStats, ready: bool },
-    Frame { w: u16, h: u16, rgba: Arc<Vec<u8>> },
+    Connected {
+        w: u16,
+        h: u16,
+        name: String,
+    },
+    Patch {
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        rgba: Vec<u8>,
+    },
+    Copy {
+        sx: u16,
+        sy: u16,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    },
+    Resize {
+        w: u16,
+        h: u16,
+    },
+    UpdateComplete {
+        stats: UpdateStats,
+        ready: bool,
+    },
+    Frame {
+        w: u16,
+        h: u16,
+        rgba: Arc<Vec<u8>>,
+    },
     VideoStats(VideoStats),
     Pairing(String),
 }
@@ -81,8 +108,10 @@ impl Vnc<TcpStream> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Vnc<S> {
     pub async fn open(stream: S, auth: &Auth, mode: StreamMode) -> Result<Self> {
-        let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, auth, mode))
-            .await.context("VNC login timed out")??;
+        let (mut reader, mut writer, info) =
+            timeout(Duration::from_secs(20), rfb::connect(stream, auth, mode))
+                .await
+                .context("VNC login timed out")??;
         let size = (info.w, info.h);
         writer.request(false, 0, 0, size.0, size.1).await?;
         let (tx, events) = mpsc::channel(64);
@@ -95,7 +124,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Vnc<S> {
                 }
             }
         });
-        Ok(Self { writer, reader, events, initial: Some(info), size, ready: false, resized: false, received_pixels: false })
+        Ok(Self {
+            writer,
+            reader,
+            events,
+            initial: Some(info),
+            size,
+            ready: false,
+            resized: false,
+            received_pixels: false,
+        })
     }
 }
 
@@ -108,33 +146,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Drop for Vnc<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session for Vnc<S> {
     async fn next_event(&mut self) -> Result<Event> {
         if let Some(info) = self.initial.take() {
-            return Ok(Event::Connected { w: info.w, h: info.h, name: info.name });
+            return Ok(Event::Connected {
+                w: info.w,
+                h: info.h,
+                name: info.name,
+            });
         }
-        Ok(match self.events.recv().await.context("VNC connection closed")?? {
-            rfb::Event::Update { x, y, w, h, rgba } => {
-                self.received_pixels = true;
-                Event::Patch { x, y, w, h, rgba }
-            }
-            rfb::Event::Copy { sx, sy, x, y, w, h } => Event::Copy { sx, sy, x, y, w, h },
-            rfb::Event::Resize { w, h } => {
-                self.size = (w, h);
-                self.resized = true;
-                self.ready = false;
-                self.received_pixels = false;
-                Event::Resize { w, h }
-            }
-            rfb::Event::UpdateComplete(stats) => {
-                self.ready = !self.resized && (self.received_pixels || self.ready);
-                self.resized = false;
-                self.received_pixels = false;
-                Event::UpdateComplete { stats, ready: self.ready }
-            }
-        })
+        Ok(
+            match self
+                .events
+                .recv()
+                .await
+                .context("VNC connection closed")??
+            {
+                rfb::Event::Update { x, y, w, h, rgba } => {
+                    self.received_pixels = true;
+                    Event::Patch { x, y, w, h, rgba }
+                }
+                rfb::Event::Copy { sx, sy, x, y, w, h } => Event::Copy { sx, sy, x, y, w, h },
+                rfb::Event::Resize { w, h } => {
+                    self.size = (w, h);
+                    self.resized = true;
+                    self.ready = false;
+                    self.received_pixels = false;
+                    Event::Resize { w, h }
+                }
+                rfb::Event::UpdateComplete(stats) => {
+                    self.ready = !self.resized && (self.received_pixels || self.ready);
+                    self.resized = false;
+                    self.received_pixels = false;
+                    Event::UpdateComplete {
+                        stats,
+                        ready: self.ready,
+                    }
+                }
+            },
+        )
     }
 
     async fn acknowledge(&mut self, event: &Event) -> Result<()> {
         if let Event::UpdateComplete { ready, .. } = event {
-            self.writer.request(*ready, 0, 0, self.size.0, self.size.1).await?;
+            self.writer
+                .request(*ready, 0, 0, self.size.0, self.size.1)
+                .await?;
         }
         Ok(())
     }

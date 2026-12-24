@@ -1,13 +1,13 @@
 //! One actor owns the selected remote desktop backend and the framebuffer.
 //! The GUI and the MCP server share a cloneable `Handle`.
 
-use crate::keys;
 use crate::backend::{self, Event, Session, VideoStats};
 use crate::rfb::{Auth, AuthFailed, StreamMode, UpdateStats};
-use crate::streaming::{BackendKind, Settings};
+use crate::streaming::{BackendKind, BitratePolicy, Settings};
+use crate::{keys, moonlight};
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
@@ -22,9 +22,15 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Connecting,
-    Pairing { pin: String },
+    Pairing {
+        pin: String,
+    },
     Idle,
-    Connected { w: u32, h: u32, name: String },
+    Connected {
+        w: u32,
+        h: u32,
+        name: String,
+    },
     /// Will retry automatically.
     Disconnected(String),
     /// Wrong credentials: waits for new ones, never retries on its own.
@@ -51,7 +57,13 @@ pub struct Frame {
 
 impl Frame {
     fn new(w: usize, h: usize) -> Self {
-        Frame { w, h, px: Arc::new(vec![0; w * h * 4]), dirty: Vec::new(), full: true }
+        Frame {
+            w,
+            h,
+            px: Arc::new(vec![0; w * h * 4]),
+            dirty: Vec::new(),
+            full: true,
+        }
     }
 
     fn resize(&mut self, w: usize, h: usize) {
@@ -67,10 +79,19 @@ impl Frame {
         let mut i = 0;
         while i < self.dirty.len() {
             let [a, b, c, d] = self.dirty[i];
-            let merged = [region[0].min(a), region[1].min(b), region[2].max(c), region[3].max(d)];
+            let merged = [
+                region[0].min(a),
+                region[1].min(b),
+                region[2].max(c),
+                region[3].max(d),
+            ];
             let merged_area = (merged[2] - merged[0]) * (merged[3] - merged[1]);
-            let separate_area = (region[2] - region[0]) * (region[3] - region[1]) + (c - a) * (d - b);
-            if region[0] <= c && region[2] >= a && region[1] <= d && region[3] >= b
+            let separate_area =
+                (region[2] - region[0]) * (region[3] - region[1]) + (c - a) * (d - b);
+            if region[0] <= c
+                && region[2] >= a
+                && region[1] <= d
+                && region[3] >= b
                 && merged_area <= separate_area.saturating_mul(2)
             {
                 region = merged;
@@ -112,7 +133,8 @@ impl Frame {
         let (cw, ch) = (w.min(self.w - x), h.min(self.h - y));
         for row in 0..ch {
             let d = ((y + row) * self.w + x) * 4;
-            Arc::make_mut(&mut self.px)[d..d + cw * 4].copy_from_slice(&src[row * w * 4..][..cw * 4]);
+            Arc::make_mut(&mut self.px)[d..d + cw * 4]
+                .copy_from_slice(&src[row * w * 4..][..cw * 4]);
         }
         self.mark(x, y, x + cw, y + ch);
     }
@@ -151,15 +173,30 @@ impl Frame {
             std::mem::take(&mut self.dirty)
         };
         self.full = false;
-        regions.into_iter().filter_map(|[x0, y0, x1, y1]| {
-            let (w, h) = (x1 - x0, y1 - y0);
-            (w > 0 && h > 0).then(|| Patch { fb_size, x: x0, y: y0, w, h, rgba: if (w, h) == fb_size { self.px.clone() } else { Arc::new(self.region(x0, y0, w, h)) } })
-        }).collect()
+        regions
+            .into_iter()
+            .filter_map(|[x0, y0, x1, y1]| {
+                let (w, h) = (x1 - x0, y1 - y0);
+                (w > 0 && h > 0).then(|| Patch {
+                    fb_size,
+                    x: x0,
+                    y: y0,
+                    w,
+                    h,
+                    rgba: if (w, h) == fb_size {
+                        self.px.clone()
+                    } else {
+                        Arc::new(self.region(x0, y0, w, h))
+                    },
+                })
+            })
+            .collect()
     }
 }
 
 enum Control {
-    Config(Config),
+    Config(Config, Settings),
+    AdaptBitrate(u32),
     Settings(Settings),
     Mode(StreamMode),
     Reconnect,
@@ -168,9 +205,19 @@ enum Control {
 }
 
 enum Input {
-    Pointer { x: u16, y: u16, buttons: u8 },
-    Key { sym: u32, down: bool },
-    Text { text: String, reply: Option<oneshot::Sender<Result<()>>> },
+    Pointer {
+        x: u16,
+        y: u16,
+        buttons: u8,
+    },
+    Key {
+        sym: u32,
+        down: bool,
+    },
+    Text {
+        text: String,
+        reply: Option<oneshot::Sender<Result<()>>>,
+    },
     Password(oneshot::Sender<Result<()>>),
 }
 
@@ -186,6 +233,7 @@ struct StreamStats {
     backend: Option<BackendKind>,
     fallback: Option<String>,
     video: Option<VideoStats>,
+    unconsumed_frames: u64,
 }
 
 pub struct StreamMetrics {
@@ -201,7 +249,11 @@ pub struct StreamMetrics {
 impl StreamStats {
     fn record(&mut self, update: UpdateStats) {
         let now = Instant::now();
-        while self.samples.front().is_some_and(|(time, _)| now.duration_since(*time) >= Duration::from_secs(1)) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= Duration::from_secs(1))
+        {
             self.samples.pop_front();
         }
         if update.encoding.is_some() {
@@ -212,7 +264,10 @@ impl StreamStats {
 
     fn metrics(&self) -> StreamMetrics {
         let now = Instant::now();
-        let recent = self.samples.iter().filter(|(time, _)| now.duration_since(*time) < Duration::from_secs(1));
+        let recent = self
+            .samples
+            .iter()
+            .filter(|(time, _)| now.duration_since(*time) < Duration::from_secs(1));
         let mut updates = 0;
         let mut bytes = 0;
         let mut seconds = 0.0;
@@ -230,14 +285,17 @@ impl StreamStats {
             receive_ms: (updates > 0).then(|| seconds * 1000.0 / updates as f64),
             backend: self.backend,
             fallback: self.fallback.clone(),
-            video: self.video.clone(),
+            video: self.video.clone().map(|mut stats| {
+                stats.dropped_frames += self.unconsumed_frames;
+                stats
+            }),
         }
     }
 }
 
 struct Shared {
     fb: Mutex<Frame>,
-    revision: AtomicU64,
+    revision: watch::Sender<u64>,
     publication: Mutex<()>,
     status: watch::Sender<Status>,
     frame_ready: watch::Sender<bool>,
@@ -252,7 +310,7 @@ impl Shared {
         let (frame_ready, _) = watch::channel(false);
         Shared {
             fb: Mutex::new(Frame::new(0, 0)),
-            revision: AtomicU64::new(0),
+            revision: watch::channel(0).0,
             publication: Mutex::new(()),
             status,
             frame_ready,
@@ -274,11 +332,16 @@ pub struct Handle(Arc<Shared>, mpsc::UnboundedSender<Cmd>);
 impl Shared {
     fn reset(&self, status: Status, backend: Option<BackendKind>, fallback: Option<String>) -> u64 {
         let _publication = self.publication.lock().unwrap();
-        let revision = self.revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let revision = self.revision.borrow().wrapping_add(1);
+        self.revision.send_replace(revision);
         self.frame_ready.send_replace(false);
         self.fb.lock().unwrap().resize(0, 0);
         *self.shot.lock().unwrap() = None;
-        *self.stats.lock().unwrap() = StreamStats { backend, fallback, ..Default::default() };
+        *self.stats.lock().unwrap() = StreamStats {
+            backend,
+            fallback,
+            ..Default::default()
+        };
         self.set_status(status);
         repaint(self);
         revision
@@ -288,14 +351,22 @@ impl Shared {
 impl Handle {
     /// Must be called inside a tokio runtime.
     pub fn spawn(cfg: Config) -> Handle {
-        Self::spawn_with_settings(cfg, Settings::default())
+        Self::spawn_headless(cfg, Settings::default())
     }
 
     pub fn spawn_with_settings(cfg: Config, settings: Settings) -> Handle {
+        Self::spawn_inner(cfg, settings, true)
+    }
+
+    pub fn spawn_headless(cfg: Config, settings: Settings) -> Handle {
+        Self::spawn_inner(cfg, settings, false)
+    }
+
+    fn spawn_inner(cfg: Config, settings: Settings, interactive: bool) -> Handle {
         let (tx, rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(Status::Connecting);
         let sh = Arc::new(Shared::new(status));
-        tokio::spawn(run(sh.clone(), rx, cfg, settings.normalized()));
+        tokio::spawn(run(sh.clone(), rx, cfg, settings.normalized(), interactive));
         Handle(sh, tx)
     }
 
@@ -320,8 +391,16 @@ impl Handle {
         self.0.fb.lock().unwrap().take_patches()
     }
 
-    pub fn reconnect(&self, cfg: Config) {
-        self.control(Control::Config(cfg), Status::Connecting);
+    pub fn reconfigure(&self, cfg: Config, settings: Settings) {
+        self.control(
+            Control::Config(cfg, settings.normalized()),
+            Status::Connecting,
+        );
+    }
+
+    pub async fn shutdown(&self) {
+        self.control(Control::Shutdown, Status::Idle);
+        let _ = timeout(Duration::from_secs(2), self.1.closed()).await;
     }
 
     pub fn set_stream_mode(&self, mode: StreamMode) {
@@ -350,7 +429,7 @@ impl Handle {
     }
 
     pub fn revision(&self) -> u64 {
-        self.0.revision.load(Ordering::SeqCst)
+        *self.0.revision.borrow()
     }
 
     fn connected_revision(&self) -> Result<u64> {
@@ -362,7 +441,9 @@ impl Handle {
     }
 
     fn send_input(&self, revision: u64, input: Input) -> Result<()> {
-        self.1.send(Cmd::Input { revision, input }).map_err(|_| anyhow::anyhow!("Screen session ended"))
+        self.1
+            .send(Cmd::Input { revision, input })
+            .map_err(|_| anyhow::anyhow!("Screen session ended"))
     }
 
     fn pointer_at(&self, revision: u64, x: u16, y: u16, buttons: u8) {
@@ -411,19 +492,21 @@ impl Handle {
         .await;
         match ok {
             Ok(r) => r,
-            Err(_) => bail!("not connected to the Mac ({:?})", self.status()),
+            Err(_) => bail!("Timed out waiting for the remote desktop"),
         }
     }
 
     /// The initial framebuffer request must finish before a complete screenshot is available.
     pub async fn wait_frame(&self, max: Duration) -> Result<()> {
         let mut ready = self.0.frame_ready.subscribe();
-        let _ = timeout(max, ready.wait_for(|ready| *ready)).await.context("initial framebuffer timed out")??;
+        let _ = timeout(max, ready.wait_for(|ready| *ready))
+            .await
+            .context("initial framebuffer timed out")??;
         Ok(())
     }
 
     /// Agent coordinates (in the last screenshot's pixel space) -> framebuffer pixel.
-    pub fn from_shot(&self, x: i32, y: i32) -> (u16, u16) {
+    pub fn screen_point(&self, x: i32, y: i32) -> (u16, u16) {
         let (fw, fh) = self.size();
         let shot = *self.0.shot.lock().unwrap();
         let (sw, sh) = shot.unwrap_or((fw, fh));
@@ -433,7 +516,7 @@ impl Handle {
     pub async fn click(&self, x: i32, y: i32, button: u8, count: u32) -> Result<()> {
         self.wait_connected(Duration::from_secs(5)).await?;
         let revision = self.connected_revision()?;
-        let (x, y) = self.from_shot(x, y);
+        let (x, y) = self.screen_point(x, y);
         let mask = match button {
             2 => 0x02,
             3 => 0x04,
@@ -453,7 +536,7 @@ impl Handle {
     pub async fn drag(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
         self.wait_connected(Duration::from_secs(5)).await?;
         let revision = self.connected_revision()?;
-        let (a, b) = (self.from_shot(x1, y1), self.from_shot(x2, y2));
+        let (a, b) = (self.screen_point(x1, y1), self.screen_point(x2, y2));
         self.pointer_at(revision, a.0, a.1, 0);
         sleep(Duration::from_millis(40)).await;
         self.pointer_at(revision, a.0, a.1, 1);
@@ -471,7 +554,7 @@ impl Handle {
     pub async fn scroll(&self, x: i32, y: i32, clicks: i32) -> Result<()> {
         self.wait_connected(Duration::from_secs(5)).await?;
         let revision = self.connected_revision()?;
-        let (x, y) = self.from_shot(x, y);
+        let (x, y) = self.screen_point(x, y);
         self.pointer_at(revision, x, y, 0);
         let mask = if clicks > 0 { 0x10 } else { 0x08 };
         for _ in 0..clicks.unsigned_abs().min(100) {
@@ -486,16 +569,25 @@ impl Handle {
     pub async fn type_text(&self, text: &str) -> Result<()> {
         let revision = self.connected_revision()?;
         let (reply, result) = oneshot::channel();
-        self.send_input(revision, Input::Text { text: text.to_owned(), reply: Some(reply) })?;
-        timeout(Duration::from_secs(30), result).await
-            .context("Text entry timed out")?.context("Screen connection changed")?
+        self.send_input(
+            revision,
+            Input::Text {
+                text: text.to_owned(),
+                reply: Some(reply),
+            },
+        )?;
+        timeout(Duration::from_secs(30), result)
+            .await
+            .context("Text entry timed out")?
+            .context("Screen connection changed")?
     }
 
     pub async fn use_password(&self) -> Result<()> {
         let revision = self.connected_revision()?;
         let (reply, result) = oneshot::channel();
         self.send_input(revision, Input::Password(reply))?;
-        timeout(Duration::from_secs(10), result).await
+        timeout(Duration::from_secs(10), result)
+            .await
             .context("Password entry timed out; inspect the field before retrying")?
             .context("Screen connection changed; inspect the field before retrying")?
     }
@@ -530,7 +622,8 @@ impl Handle {
         }
         let (nw, nh) = shot_size(w, h, max_w);
         let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let img = image::RgbaImage::from_raw(w, h, Arc::unwrap_or_clone(px)).context("bad frame")?;
+            let img =
+                image::RgbaImage::from_raw(w, h, Arc::unwrap_or_clone(px)).context("bad frame")?;
             let img = if (nw, nh) != (w, h) {
                 image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
             } else {
@@ -579,10 +672,16 @@ async fn receive_control(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Control {
     }
 }
 
-async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Config, mut settings: Settings) {
+async fn run(
+    sh: Arc<Shared>,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    mut cfg: Config,
+    mut settings: Settings,
+    interactive: bool,
+) {
     let mut backoff = 1u64;
-    let mut mode = StreamMode::default();
     let mut stopped = false;
+    let mut effective_bitrate = settings.bitrate_mbps;
     loop {
         let control = if stopped {
             receive_control(&mut rx).await
@@ -590,16 +689,29 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
             let mut last_error = None;
             let mut requested_control = None;
             for &kind in settings.backends() {
-                let revision = sh.reset(Status::Connecting, Some(kind), last_error.as_ref().map(|e: &anyhow::Error| e.to_string()));
+                let revision = sh.reset(
+                    Status::Connecting,
+                    Some(kind),
+                    last_error.as_ref().map(|e: &anyhow::Error| e.to_string()),
+                );
+                let active_settings = Settings {
+                    bitrate_mbps: effective_bitrate,
+                    ..settings
+                };
                 let result = match kind {
                     BackendKind::Vnc => {
-                        let opening = backend::Vnc::connect(&cfg.host, cfg.port, &cfg.auth, mode);
+                        let opening = backend::Vnc::connect(
+                            &cfg.host,
+                            cfg.port,
+                            &cfg.auth,
+                            settings.vnc_mode,
+                        );
                         tokio::select! {
                             biased;
                             control = receive_control(&mut rx) => Ok(control),
                             opened = opening => match opened {
                                 Ok(mut connected) => {
-                                    let result = run_connected(&sh, &mut rx, &cfg, revision, &mut connected).await;
+                                    let result = run_connected(&sh, &mut rx, &cfg, revision, &mut connected, active_settings).await;
                                     connected.close().await;
                                     result
                                 }
@@ -607,13 +719,39 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
                             }
                         }
                     }
-                    BackendKind::Moonlight => Err(anyhow::anyhow!("Moonlight native backend unavailable")),
+                    BackendKind::Moonlight => {
+                        match moonlight::Moonlight::spawn(&cfg, active_settings, interactive) {
+                            Ok(mut connected) => {
+                                let result = run_connected(
+                                    &sh,
+                                    &mut rx,
+                                    &cfg,
+                                    revision,
+                                    &mut connected,
+                                    active_settings,
+                                )
+                                .await;
+                                connected.close().await;
+                                result
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                 };
                 match result {
-                    Ok(control) => { requested_control = Some(control); break; }
+                    Ok(control) => {
+                        requested_control = Some(control);
+                        break;
+                    }
                     Err(error) => {
-                        if matches!(sh.status.borrow().clone(), Status::Connected { .. }) { backoff = 1; }
+                        if matches!(sh.status.borrow().clone(), Status::Connected { .. }) {
+                            backoff = 1;
+                        }
+                        let authentication_failed = error.is::<moonlight::AuthenticationError>();
                         last_error = Some(error);
+                        if authentication_failed {
+                            break;
+                        }
                     }
                 }
             }
@@ -621,10 +759,14 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
                 control
             } else {
                 let error = last_error.expect("at least one backend");
-                let authentication_failed = error.downcast_ref::<AuthFailed>().is_some();
+                let authentication_failed =
+                    error.is::<AuthFailed>() || error.is::<moonlight::AuthenticationError>();
                 let retry = settings.automatic_reconnect && !authentication_failed;
-                let status = if authentication_failed { Status::AuthFailed(error.to_string()) }
-                    else { Status::Disconnected(error.to_string()) };
+                let status = if authentication_failed {
+                    Status::AuthFailed(error.to_string())
+                } else {
+                    Status::Disconnected(error.to_string())
+                };
                 sh.reset(status, None, None);
                 if retry {
                     let delay = Duration::from_secs(backoff);
@@ -640,12 +782,31 @@ async fn run(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>, mut cfg: Con
             }
         };
         match control {
-            Control::Config(next) => { cfg = next; stopped = false; }
-            Control::Settings(next) => { settings = next; stopped = false; }
-            Control::Mode(next) => mode = next,
-            Control::Reconnect => stopped = false,
-            Control::Disconnect => { stopped = true; sh.reset(Status::Idle, None, None); }
-            Control::Shutdown => { sh.reset(Status::Idle, None, None); return; }
+            Control::Config(next, preferences) => {
+                cfg = next;
+                settings = preferences;
+                effective_bitrate = preferences.bitrate_mbps;
+                stopped = false;
+            }
+            Control::Settings(next) => {
+                settings = next;
+                effective_bitrate = next.bitrate_mbps;
+                stopped = false;
+            }
+            Control::AdaptBitrate(rate) => effective_bitrate = rate,
+            Control::Mode(next) => settings.vnc_mode = next,
+            Control::Reconnect => {
+                stopped = false;
+                effective_bitrate = settings.bitrate_mbps;
+            }
+            Control::Disconnect => {
+                stopped = true;
+                sh.reset(Status::Idle, None, None);
+            }
+            Control::Shutdown => {
+                sh.reset(Status::Idle, None, None);
+                return;
+            }
         }
         backoff = 1;
     }
@@ -659,23 +820,39 @@ fn repaint(sh: &Shared) {
 
 fn publish(sh: &Shared, revision: u64, event: Event) {
     let _publication = sh.publication.lock().unwrap();
-    if sh.revision.load(Ordering::SeqCst) != revision {
+    if *sh.revision.borrow() != revision {
         return;
     }
     match event {
         Event::Connected { w, h, name } => {
             sh.fb.lock().unwrap().resize(w as usize, h as usize);
-            sh.set_status(Status::Connected { w: w.into(), h: h.into(), name });
+            sh.set_status(Status::Connected {
+                w: w.into(),
+                h: h.into(),
+                name,
+            });
         }
-        Event::Patch { x, y, w, h, rgba } => sh.fb.lock().unwrap().blit(x as _, y as _, w as _, h as _, &rgba),
-        Event::Copy { sx, sy, x, y, w, h } => sh.fb.lock().unwrap().copy(sx as _, sy as _, x as _, y as _, w as _, h as _),
+        Event::Patch { x, y, w, h, rgba } => sh
+            .fb
+            .lock()
+            .unwrap()
+            .blit(x as _, y as _, w as _, h as _, &rgba),
+        Event::Copy { sx, sy, x, y, w, h } => sh
+            .fb
+            .lock()
+            .unwrap()
+            .copy(sx as _, sy as _, x as _, y as _, w as _, h as _),
         Event::Resize { w, h } => {
             sh.fb.lock().unwrap().resize(w as usize, h as usize);
             sh.frame_ready.send_replace(false);
             *sh.shot.lock().unwrap() = None;
             let current = sh.status.borrow().clone();
             if let Status::Connected { name, .. } = current {
-                sh.set_status(Status::Connected { w: w.into(), h: h.into(), name });
+                sh.set_status(Status::Connected {
+                    w: w.into(),
+                    h: h.into(),
+                    name,
+                });
             }
         }
         Event::UpdateComplete { stats, ready } => {
@@ -685,10 +862,23 @@ fn publish(sh: &Shared, revision: u64, event: Event) {
         Event::Frame { w, h, rgba } => {
             let mut fb = sh.fb.lock().unwrap();
             let changed_size = (fb.w, fb.h) != (w as usize, h as usize);
-            *fb = Frame { w: w.into(), h: h.into(), px: rgba, dirty: Vec::new(), full: true };
+            if fb.full && fb.w != 0 {
+                sh.stats.lock().unwrap().unconsumed_frames += 1;
+            }
+            *fb = Frame {
+                w: w.into(),
+                h: h.into(),
+                px: rgba,
+                dirty: Vec::new(),
+                full: true,
+            };
             if changed_size {
                 *sh.shot.lock().unwrap() = None;
-                sh.set_status(Status::Connected { w: w.into(), h: h.into(), name: "Sunshine desktop".into() });
+                sh.set_status(Status::Connected {
+                    w: w.into(),
+                    h: h.into(),
+                    name: "Sunshine desktop".into(),
+                });
             }
             sh.frame_ready.send_replace(true);
         }
@@ -699,15 +889,37 @@ fn publish(sh: &Shared, revision: u64, event: Event) {
 }
 
 async fn run_connected<B: Session>(
-    sh: &Shared, rx: &mut mpsc::UnboundedReceiver<Cmd>, cfg: &Config, revision: u64, connected: &mut B,
+    sh: &Shared,
+    rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    cfg: &Config,
+    revision: u64,
+    connected: &mut B,
+    settings: Settings,
 ) -> Result<Control> {
+    let mut changes = sh.revision.subscribe();
+    tokio::select! {
+        biased;
+        _ = async { let _ = changes.wait_for(|current| *current != revision).await; } => Ok(receive_control(rx).await),
+        result = drive(sh, rx, cfg, revision, connected, settings) => result,
+    }
+}
+
+async fn drive<B: Session>(
+    sh: &Shared,
+    rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    cfg: &Config,
+    revision: u64,
+    connected: &mut B,
+    settings: Settings,
+) -> Result<Control> {
+    let mut policy = BitratePolicy::new(settings);
     loop {
         tokio::select! {
             command = rx.recv() => match command {
                 None => return Ok(Control::Shutdown),
                 Some(Cmd::Control(control)) => return Ok(control),
                 Some(Cmd::Input { revision: requested, input }) => {
-                    if requested != revision || requested != sh.revision.load(Ordering::SeqCst)
+                    if requested != revision || requested != *sh.revision.borrow()
                         || !matches!(*sh.status.borrow(), Status::Connected { .. }) {
                         continue;
                     }
@@ -737,6 +949,10 @@ async fn run_connected<B: Session>(
             },
             event = connected.next_event() => {
                 let event = event?;
+                if let Event::VideoStats(stats) = &event
+                    && let Some(rate) = policy.observe(stats.poor_connection) {
+                    return Ok(Control::AdaptBitrate(rate));
+                }
                 connected.acknowledge(&event).await?;
                 publish(sh, revision, event);
             }
@@ -747,6 +963,190 @@ async fn run_connected<B: Session>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn video_frames_share_pixels_with_viewer_and_screenshot_and_reject_stale_events() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared::new(watch::channel(Status::Connecting).0));
+        let handle = Handle(shared.clone(), tx);
+        let revision = shared.reset(Status::Connecting, Some(BackendKind::Moonlight), None);
+        let initial = Arc::new(vec![10, 20, 30, 255]);
+        publish(
+            &shared,
+            revision,
+            Event::Frame {
+                w: 1,
+                h: 1,
+                rgba: initial.clone(),
+            },
+        );
+        let latest = Arc::new(vec![40, 50, 60, 255]);
+        publish(
+            &shared,
+            revision,
+            Event::Frame {
+                w: 1,
+                h: 1,
+                rgba: latest.clone(),
+            },
+        );
+        publish(&shared, revision, Event::VideoStats(VideoStats::default()));
+        assert_eq!(handle.stream_metrics().video.unwrap().dropped_frames, 1);
+        let patches = handle.take_patches();
+        assert!(Arc::ptr_eq(&patches[0].rgba, &latest));
+        assert!(handle.take_patches().is_empty());
+        let (png, size) = handle.screenshot_png(1280).await.unwrap();
+        assert_eq!(size, (1, 1));
+        assert_eq!(
+            image::load_from_memory(&png).unwrap().to_rgba8().as_raw(),
+            &*latest
+        );
+        handle.disconnect();
+        publish(
+            &shared,
+            revision,
+            Event::Frame {
+                w: 1,
+                h: 1,
+                rgba: initial,
+            },
+        );
+        assert_eq!(handle.size(), (0, 0));
+        assert_eq!(handle.status(), Status::Idle);
+        assert!(handle.use_password().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_interrupts_a_pending_password_without_replaying_it() {
+        struct Stalled {
+            started: Option<oneshot::Sender<()>>,
+        }
+        impl Session for Stalled {
+            async fn next_event(&mut self) -> Result<Event> {
+                std::future::pending().await
+            }
+            async fn acknowledge(&mut self, _: &Event) -> Result<()> {
+                Ok(())
+            }
+            async fn pointer(&mut self, _: u16, _: u16, _: u8) -> Result<()> {
+                unreachable!()
+            }
+            async fn key(&mut self, _: u32, _: bool) -> Result<()> {
+                unreachable!()
+            }
+            async fn text(&mut self, _: &str) -> Result<()> {
+                self.started.take().unwrap().send(()).unwrap();
+                std::future::pending().await
+            }
+        }
+        timeout(Duration::from_secs(2), async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let shared = Arc::new(Shared::new(
+                watch::channel(Status::Connected {
+                    w: 1,
+                    h: 1,
+                    name: String::new(),
+                })
+                .0,
+            ));
+            let handle = Handle(shared.clone(), tx);
+            let (started, ready) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let config = Config {
+                    host: "test".into(),
+                    port: 5900,
+                    auth: Auth {
+                        user: "test".into(),
+                        pass: "synthetic".into(),
+                    },
+                };
+                let mut backend = Stalled {
+                    started: Some(started),
+                };
+                run_connected(
+                    &shared,
+                    &mut rx,
+                    &config,
+                    0,
+                    &mut backend,
+                    Settings::default(),
+                )
+                .await
+            });
+            let entry = tokio::spawn({
+                let handle = handle.clone();
+                async move { handle.use_password().await }
+            });
+            ready.await.unwrap();
+            handle.disconnect();
+            assert!(matches!(task.await.unwrap().unwrap(), Control::Disconnect));
+            assert!(entry.await.unwrap().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback TCP"]
+    async fn auto_fallback_reconnects_vnc_and_closes_on_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let config = Config {
+                host: "127.0.0.1".into(),
+                port,
+                auth: Auth {
+                    user: "test".into(),
+                    pass: String::new(),
+                },
+            };
+            let screen = Handle::spawn_headless(
+                config,
+                Settings {
+                    sunshine_port: port,
+                    ..Default::default()
+                },
+            );
+            for attempt in 0..2 {
+                let (mut client, _) = listener.accept().await.unwrap();
+                client.write_all(b"RFB 003.008\n").await.unwrap();
+                client.read_exact(&mut [0; 12]).await.unwrap();
+                client.write_all(&[1, 1]).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 1);
+                client.write_u32(0).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 1);
+                client.write_all(&[0, 1, 0, 1]).await.unwrap();
+                client.write_all(&[0; 20]).await.unwrap();
+                client.read_exact(&mut [0; 20]).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 2);
+                client.read_u8().await.unwrap();
+                let count = client.read_u16().await.unwrap();
+                client
+                    .read_exact(&mut vec![0; usize::from(count) * 4])
+                    .await
+                    .unwrap();
+                client.read_exact(&mut [0; 10]).await.unwrap();
+                client
+                    .write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 255, 0])
+                    .await
+                    .unwrap();
+                screen.wait_frame(Duration::from_secs(2)).await.unwrap();
+                let metrics = screen.stream_metrics();
+                assert_eq!(metrics.backend, Some(BackendKind::Vnc));
+                assert!(metrics.fallback.is_some());
+                if attempt == 1 {
+                    screen.shutdown().await;
+                    assert_eq!(screen.status(), Status::Idle);
+                    assert_eq!(screen.size(), (0, 0));
+                    assert_eq!(client.read_to_end(&mut Vec::new()).await.unwrap(), 10);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn framebuffer_requests_resume_after_empty_updates_and_resize() {
@@ -780,12 +1180,20 @@ mod tests {
             let (_tx, mut rx) = mpsc::unbounded_channel();
             let (status, _) = watch::channel(Status::Connecting);
             let sh = Arc::new(Shared::new(status));
-            let cfg = Config { host: String::new(), port: 0, auth: Auth { user: String::new(), pass: String::new() } };
+            let cfg = Config {
+                host: String::new(),
+                port: 0,
+                auth: Auth {
+                    user: String::new(),
+                    pass: String::new(),
+                },
+            };
             let session = tokio::spawn({
                 let sh = sh.clone();
                 async move {
-                    let mut backend = backend::Vnc::open(client, &cfg.auth, StreamMode::FullColor).await?;
-                    run_connected(&sh, &mut rx, &cfg, 0, &mut backend).await
+                    let mut backend =
+                        backend::Vnc::open(client, &cfg.auth, StreamMode::FullColor).await?;
+                    run_connected(&sh, &mut rx, &cfg, 0, &mut backend, Settings::default()).await
                 }
             });
 
@@ -830,10 +1238,15 @@ mod tests {
             server.write_all(&[0, 0, 0, 0]).await.unwrap();
             expect_request(&mut server, true, 3, 2).await;
             assert!(*sh.frame_ready.borrow());
-            assert_eq!(sh.fb.lock().unwrap().region(0, 0, 3, 2), [255, 0, 0, 255].repeat(6));
+            assert_eq!(
+                sh.fb.lock().unwrap().region(0, 0, 3, 2),
+                [255, 0, 0, 255].repeat(6)
+            );
             drop(server);
             assert!(session.await.unwrap().is_err());
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -849,9 +1262,18 @@ mod tests {
     #[test]
     fn copy_handles_overlap() {
         let mut f = Frame::new(4, 1);
-        f.blit(0, 0, 4, 1, &[1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255]);
+        f.blit(
+            0,
+            0,
+            4,
+            1,
+            &[1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255],
+        );
         f.copy(0, 0, 1, 0, 3, 1); // shift right by one, overlapping
-        assert_eq!(f.region(0, 0, 4, 1)[..], [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255]);
+        assert_eq!(
+            f.region(0, 0, 4, 1)[..],
+            [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255]
+        );
     }
 
     #[test]
@@ -863,7 +1285,15 @@ mod tests {
         frame.copy(0, 0, 1, 1, 4, 4); // clipped to 3x3 with overlapping rows
         let patch = frame.take_patches().pop().unwrap();
         assert_eq!((patch.x, patch.y, patch.w, patch.h), (1, 1, 3, 3));
-        assert_eq!(*patch.rgba, [pixels[0..12].to_vec(), pixels[16..28].to_vec(), pixels[32..44].to_vec()].concat());
+        assert_eq!(
+            *patch.rgba,
+            [
+                pixels[0..12].to_vec(),
+                pixels[16..28].to_vec(),
+                pixels[32..44].to_vec()
+            ]
+            .concat()
+        );
         frame.copy(1, 1, 0, 0, 3, 3);
         assert_eq!(frame.region(0, 0, 3, 3), *patch.rgba);
     }
@@ -893,8 +1323,14 @@ mod tests {
         f.blit(5, 6, 1, 1, &[0; 4]);
         let patches = f.take_patches();
         assert_eq!(patches.len(), 2);
-        assert_eq!((patches[0].x, patches[0].y, patches[0].w, patches[0].h), (1, 1, 2, 2));
-        assert_eq!((patches[1].x, patches[1].y, patches[1].w, patches[1].h), (5, 6, 1, 1));
+        assert_eq!(
+            (patches[0].x, patches[0].y, patches[0].w, patches[0].h),
+            (1, 1, 2, 2)
+        );
+        assert_eq!(
+            (patches[1].x, patches[1].y, patches[1].w, patches[1].h),
+            (5, 6, 1, 1)
+        );
         assert!(f.take_patches().is_empty());
     }
 
@@ -906,7 +1342,10 @@ mod tests {
         f.blit(3, 1, 1, 2, &[0; 8]);
         let patches = f.take_patches();
         assert_eq!(patches.len(), 1);
-        assert_eq!((patches[0].x, patches[0].y, patches[0].w, patches[0].h), (1, 1, 3, 2));
+        assert_eq!(
+            (patches[0].x, patches[0].y, patches[0].w, patches[0].h),
+            (1, 1, 3, 2)
+        );
     }
 
     #[test]
@@ -931,7 +1370,10 @@ mod tests {
         assert_eq!(patches.len(), 16);
         assert!(patches.iter().map(|p| p.w * p.h).sum::<usize>() < 3_000);
         for i in 0..17 {
-            assert!(patches.iter().any(|p| i * 50 >= p.x && i * 50 < p.x + p.w && i * 50 >= p.y && i * 50 < p.y + p.h));
+            assert!(patches.iter().any(|p| i * 50 >= p.x
+                && i * 50 < p.x + p.w
+                && i * 50 >= p.y
+                && i * 50 < p.y + p.h));
         }
     }
 
@@ -940,26 +1382,43 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(Status::Connecting);
         let sh = Arc::new(Shared::new(status));
-        sh.set_status(Status::Connected { w: 1, h: 1, name: String::new() });
+        sh.set_status(Status::Connected {
+            w: 1,
+            h: 1,
+            name: String::new(),
+        });
         assert!(matches!(Handle(sh, tx).status(), Status::Connected { .. }));
     }
 
     #[test]
     fn reconnect_invalidates_the_previous_macs_frame_and_screenshot_coordinates() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (status, _) = watch::channel(Status::Connected { w: 2, h: 2, name: String::new() });
+        let (status, _) = watch::channel(Status::Connected {
+            w: 2,
+            h: 2,
+            name: String::new(),
+        });
         let shared = Arc::new(Shared::new(status));
         shared.fb.lock().unwrap().resize(2, 2);
         shared.frame_ready.send_replace(true);
         *shared.shot.lock().unwrap() = Some((1, 1));
         let h = Handle(shared.clone(), tx);
-        let cfg = Config { host: "next.local".into(), port: 5900, auth: Auth { user: "user".into(), pass: String::new() } };
-        h.reconnect(cfg);
+        let cfg = Config {
+            host: "next.local".into(),
+            port: 5900,
+            auth: Auth {
+                user: "user".into(),
+                pass: String::new(),
+            },
+        };
+        h.reconfigure(cfg, Settings::default());
         assert_eq!(h.status(), Status::Connecting);
         assert_eq!(h.size(), (0, 0));
         assert!(!*shared.frame_ready.borrow());
         assert!(shared.shot.lock().unwrap().is_none());
-        assert!(matches!(rx.try_recv().unwrap(), Cmd::Control(Control::Config(cfg)) if cfg.host == "next.local"));
+        assert!(
+            matches!(rx.try_recv().unwrap(), Cmd::Control(Control::Config(cfg, _)) if cfg.host == "next.local")
+        );
     }
 
     #[test]
@@ -977,10 +1436,13 @@ mod tests {
     #[test]
     fn agent_coordinates_scale_to_mac_pixels() {
         // pixel centres map to pixel centres
-        assert_eq!(scale_point((640, 400), (1280, 800), (2880, 1800)), (1441, 901));
+        assert_eq!(
+            scale_point((640, 400), (1280, 800), (2880, 1800)),
+            (1441, 901)
+        );
         // out of range is clamped to the screen
         let (x, y) = scale_point((9999, -5), (1280, 800), (2880, 1800));
-        assert!(x >= 2877 && x <= 2879 && y <= 2);
+        assert!((2877..=2879).contains(&x) && y <= 2);
         assert_eq!(scale_point((1, 1), (0, 0), (10, 10)), (0, 0));
     }
 }

@@ -8,22 +8,22 @@
     <img src="https://img.shields.io/badge/platform-Windows-1473e6" alt="Windows" />
     <img src="https://img.shields.io/badge/built%20with-Rust-dea584" alt="Rust" />
   </p>
-  <p><a href="https://github.com/Stefanos0710/macbridge/releases/latest"><strong>⬇ Download for Windows</strong></a></p>
+  <p><a href="https://github.com/Stefanos0710/macbridge/releases/latest"><strong>Download for Windows</strong></a></p>
   <p>
-    <a href="#-quick-start">Quick start</a> ·
-    <a href="#-streaming">Streaming</a> ·
-    <a href="#-agent-tools">Agent tools</a> ·
-    <a href="#-troubleshooting">Troubleshooting</a>
+    <a href="#quick-start">Quick start</a> ·
+    <a href="#streaming">Streaming</a> ·
+    <a href="#agent-tools">Agent tools</a> ·
+    <a href="#troubleshooting">Troubleshooting</a>
   </p>
 </div>
 
 ```mermaid
 flowchart LR
-    subgraph win["🪟 Windows"]
+    subgraph win["Windows"]
         app["macbridge"]
         agent["Claude Code<br/>or any MCP client"]
     end
-    subgraph mac["🍎 Mac"]
+    subgraph mac["Mac"]
         video["Sunshine or<br/>Screen Sharing"]
         ssh["Remote Login"]
     end
@@ -32,19 +32,19 @@ flowchart LR
     app -- "SSH" --> ssh
 ```
 
-## ✨ Highlights
+## Highlights
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### 🖥️ Remote desktop
+### Remote desktop
 Sunshine / Moonlight or VNC in the same window. **Auto** picks one for you and reconnects on its own.
 
 </td>
 <td width="50%" valign="top">
 
-### 🤖 Agent control
+### Agent control
 Claude Code can see the screen, click, type and run commands, while you watch.
 
 </td>
@@ -52,13 +52,13 @@ Claude Code can see the screen, click, type and run commands, while you watch.
 <tr>
 <td valign="top">
 
-### 📁 Files
+### Files
 Select a file in Finder and save it to Windows through a normal save dialog.
 
 </td>
 <td valign="top">
 
-### ⏰ Scheduled jobs
+### Scheduled jobs
 Run commands on the Mac later, weekly or once. macOS runs them even when macbridge is closed.
 
 </td>
@@ -66,20 +66,20 @@ Run commands on the Mac later, weekly or once. macOS runs them even when macbrid
 <tr>
 <td valign="top">
 
-### 🔋 Power
+### Power
 Control system sleep, display sleep and Low Power Mode over SSH.
 
 </td>
 <td valign="top">
 
-### 🔐 Credentials
+### Credentials
 Named connection profiles. Passwords and the MCP token stay in Windows Credential Manager.
 
 </td>
 </tr>
 </table>
 
-## 🚀 Quick start
+## Quick start
 
 **1. Prepare the Mac.** In **System Settings → General → Sharing**, turn on **Screen Sharing** and **Remote Login**. Both computers need to reach each other over a private network such as [Tailscale](https://tailscale.com/download).
 
@@ -123,7 +123,7 @@ Open **Connections** to pick a profile or add one. **Save profile** stores name,
 
 </details>
 
-## 🎬 Streaming
+## Streaming
 
 Choose the backend under **Connections** or **Settings**.
 
@@ -169,7 +169,7 @@ Needs Remote Login. macOS may ask once to allow Finder automation. Use a new fil
 
 </details>
 
-## 🤖 Agent tools
+## Agent tools
 
 Open **Agent & MCP** → **Copy Claude Code command** and run it in a Windows terminal:
 
@@ -193,7 +193,7 @@ The window and the MCP server share one session. The endpoint listens on `127.0.
 
 For long-running work, macbridge can also start a Claude Code task on the Mac. It runs in `screen` and survives disconnects; logs are in `~/.macbridge` on the Mac. Install Claude Code there and run `claude` once to sign in.
 
-## ⌨️ Command line
+## Command line
 
 ```powershell
 macbridge setup --host 100.x.y.z --user <mac-user>
@@ -205,13 +205,13 @@ macbridge agent status
 
 The executable is a Windows GUI program: use `Start-Process -Wait`, or pipe to `Out-Host`, to see CLI output. Headless commands use the saved streaming settings; Moonlight must have been paired in the window first.
 
-## 🧭 Good to know
+## Good to know
 
 - Windows **Ctrl** is Mac **Cmd**, **Alt** is **Option**. Pasting types your Windows clipboard on the Mac.
 - SSH currently accepts any host key. Use a private, trusted network.
 - **Skip permission prompts** in agent mode runs `claude -p --dangerously-skip-permissions`. Only use it on a Mac dedicated to that.
 
-## 🛠️ Troubleshooting
+## Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
@@ -222,7 +222,7 @@ The executable is a Windows GUI program: use `Start-Process -Wait`, or pipe to `
 | Cannot save a file | Select exactly one file, check Remote Login, allow Finder automation. |
 | SSH or power controls unavailable | Turn on Remote Login. Some power settings need an administrator account. |
 
-## 🧑‍💻 Development
+## Development
 
 ```powershell
 cargo test --locked

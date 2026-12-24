@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0
+
+- **Sunshine / Moonlight** video in the macbridge window, next to VNC. **Auto** prefers an already paired Sunshine host and falls back to VNC; a changed host certificate stops the connection.
+- Streaming settings for resolution, frame rate, bitrate, codec, hardware decoding, fallback and reconnect, with live diagnostics.
+- New MCP tools: `use_password`, and `schedule_add` / `schedule_list` / `schedule_remove` to run commands on the Mac later.
+- `macbridge.exe` now carries the macbridge icon, so Explorer and pinned taskbar shortcuts no longer show the generic one.
+
+### Install
+
+Download `macbridge.exe` (or the zip) below and start it. The file is not code-signed, so Windows SmartScreen may warn you: choose **More info** > **Run anyway** if you trust this repository. Compare the download with `SHA256SUMS.txt` to check it arrived intact.
+
+The download works over VNC on its own. Sunshine / Moonlight additionally needs a helper you [build from source](docs/streaming-upgrade.md#windows-client-build). That path has been tested against a local mock, not yet against a real Sunshine Mac.
+
 ## 1.0.0
 
 First public release.

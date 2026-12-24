@@ -1,0 +1,2 @@
+// Rebuild macbridge.res after changing the icon (from this folder): rc.exe /nologo /fo macbridge.res app.rc
+1 ICON "macbridge.ico"

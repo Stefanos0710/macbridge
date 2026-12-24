@@ -91,6 +91,27 @@ struct ExecArgs {
     timeout_secs: Option<u64>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct ScheduleArgs {
+    /// Job name (letters, digits, - or _). An existing job with this name is replaced.
+    name: String,
+    /// Shell command to run, in a zsh login shell
+    command: String,
+    /// Time of day on the Mac, HH:MM (24 h)
+    time: String,
+    /// Repeat on these weekdays: mon, tue, wed, thu, fri, sat, sun. Leave empty for a one-time job.
+    #[serde(default)]
+    weekdays: Vec<String>,
+    /// Run once on this date, YYYY-MM-DD. Leave out for a weekly job.
+    date: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct JobArgs {
+    /// Job name, as shown by schedule_list
+    name: String,
+}
+
 fn ok(msg: impl Into<String>) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::success(vec![Content::text(msg)]))
 }
@@ -167,6 +188,14 @@ impl Bridge {
         }
     }
 
+    #[tool(description = "Enter the current Mac profile's saved login password into the focused password field. First verify on the screenshot that a masked password field is focused. Never use this in a visible text field or an untrusted app. Takes no arguments, returns only status, and does not submit the form.")]
+    async fn use_password(&self) -> Result<CallToolResult, ErrorData> {
+        match self.screen.use_password().await {
+            Ok(()) => ok("Password entered"),
+            Err(e) => fail(e),
+        }
+    }
+
     #[tool(description = "Press a key or key combination. cmd = Command, alt = Option.")]
     async fn key(&self, Parameters(a): Parameters<KeyArgs>) -> Result<CallToolResult, ErrorData> {
         match self.screen.press(&a.combo).await {
@@ -179,6 +208,34 @@ impl Bridge {
     async fn ssh_exec(&self, Parameters(a): Parameters<ExecArgs>) -> Result<CallToolResult, ErrorData> {
         let t = Duration::from_secs(a.timeout_secs.unwrap_or(60).clamp(1, 3600));
         match self.ssh.exec(&a.command, a.cwd.as_deref(), t).await {
+            Ok(r) => ok(r.render()),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(description = "Schedule a shell command on the Mac, weekly on chosen weekdays or once on a date. Saved on the Mac and run by macOS itself, without MacBridge being connected. The Mac user must be logged in; a job missed while asleep runs on wake.")]
+    async fn schedule_add(&self, Parameters(a): Parameters<ScheduleArgs>) -> Result<CallToolResult, ErrorData> {
+        self.script(crate::schedule::add(&a.name, &a.command, &a.time, &a.weekdays, a.date.as_deref())).await
+    }
+
+    #[tool(description = "List the commands scheduled on the Mac with schedule_add.")]
+    async fn schedule_list(&self) -> Result<CallToolResult, ErrorData> {
+        self.script(Ok(crate::schedule::LIST.into())).await
+    }
+
+    #[tool(description = "Delete a scheduled command.")]
+    async fn schedule_remove(&self, Parameters(a): Parameters<JobArgs>) -> Result<CallToolResult, ErrorData> {
+        self.script(crate::schedule::remove(&a.name)).await
+    }
+}
+
+impl Bridge {
+    async fn script(&self, script: Result<String>) -> Result<CallToolResult, ErrorData> {
+        let script = match script {
+            Ok(s) => s,
+            Err(e) => return fail(e),
+        };
+        match self.ssh.exec(&script, None, Duration::from_secs(60)).await {
             Ok(r) => ok(r.render()),
             Err(e) => fail(e),
         }

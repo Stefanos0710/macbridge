@@ -14,6 +14,7 @@ mod power;
 #[allow(dead_code)]
 mod rfb;
 mod scale;
+mod schedule;
 #[allow(dead_code)]
 mod session;
 #[allow(dead_code)]

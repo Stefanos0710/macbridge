@@ -6,10 +6,11 @@ use crate::rfb::{self, Auth, AuthFailed, Event, StreamMode, UpdateStats};
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 
 #[derive(Clone)]
@@ -159,6 +160,7 @@ impl Frame {
 enum Cmd {
     Pointer { x: u16, y: u16, buttons: u8 },
     Key { sym: u32, down: bool },
+    UsePassword { revision: u64, reply: oneshot::Sender<Result<()>> },
     SetConfig(Config),
     SetMode(StreamMode),
 }
@@ -214,6 +216,7 @@ struct Shared {
     fb: Mutex<Frame>,
     tx: mpsc::UnboundedSender<Cmd>,
     status: watch::Sender<Status>,
+    connection_revision: AtomicU64,
     frame_ready: watch::Sender<bool>,
     stats: Mutex<StreamStats>,
     repaint: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -228,6 +231,7 @@ impl Shared {
             fb: Mutex::new(Frame::new(0, 0)),
             tx,
             status,
+            connection_revision: AtomicU64::new(0),
             frame_ready,
             stats: Mutex::new(StreamStats::default()),
             repaint: OnceLock::new(),
@@ -284,6 +288,7 @@ impl Handle {
     pub fn reconnect(&self, cfg: Config) {
         // A newly selected profile must not expose the previous Mac's frame or shot coordinates.
         self.0.set_status(Status::Connecting);
+        self.0.connection_revision.fetch_add(1, Ordering::SeqCst);
         self.0.frame_ready.send_replace(false);
         self.0.fb.lock().unwrap().resize(0, 0);
         *self.0.shot.lock().unwrap() = None;
@@ -403,6 +408,19 @@ impl Handle {
             sleep(Duration::from_millis(6)).await;
         }
         Ok(())
+    }
+
+    /// Ask the connected session to type its own login password directly.
+    pub async fn use_password(&self) -> Result<()> {
+        let revision = self.0.connection_revision.load(Ordering::SeqCst);
+        if !matches!(self.status(), Status::Connected { .. }) {
+            bail!("The Mac must be connected before entering its password");
+        }
+        let (reply, result) = oneshot::channel();
+        self.0.tx.send(Cmd::UsePassword { revision, reply }).map_err(|_| anyhow::anyhow!("Screen session ended"))?;
+        timeout(Duration::from_secs(10), result).await
+            .context("Password entry timed out; check the password field before retrying")?
+            .context("The screen connection changed; check the password field before retrying")?
     }
 
     pub async fn press(&self, combo: &str) -> Result<()> {
@@ -551,6 +569,7 @@ async fn run_stream<S>(sh: &Arc<Shared>, rx: &mut mpsc::UnboundedReceiver<Cmd>, 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let revision = sh.connection_revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let (mut reader, mut writer, info) = timeout(Duration::from_secs(20), rfb::connect(stream, &cfg.auth, mode))
         .await
         .context("login timed out")??;
@@ -575,7 +594,7 @@ where
     let res: Result<Exit> = async {
         let mut full = false;
         let mut received_pixels = false;
-        loop {
+        'input: loop {
             tokio::select! {
                 ev = erx.recv() => {
                     let ev = ev.context("connection closed")??;
@@ -620,6 +639,34 @@ where
                     Some(Cmd::SetMode(next)) => return Ok(Exit::NewMode(next)),
                     Some(Cmd::Pointer { x, y, buttons }) => writer.pointer(buttons, x, y).await?,
                     Some(Cmd::Key { sym, down }) => writer.key(sym, down).await?,
+                    Some(Cmd::UsePassword { revision: requested, reply }) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if requested != revision || requested != sh.connection_revision.load(Ordering::SeqCst) {
+                            let _ = reply.send(Err(anyhow::anyhow!("The screen connection changed; focus the password field again")));
+                            continue;
+                        }
+                        let pass = &cfg.auth.pass;
+                        if pass.is_empty() || pass.chars().any(char::is_control) {
+                            let _ = reply.send(Err(anyhow::anyhow!("The Mac password is empty or contains unsupported control characters")));
+                            continue;
+                        }
+                        // Keep the entire password in this stream's input sequence, so other queued
+                        // mouse and keyboard events cannot interrupt it or redirect it to another Mac.
+                        for c in pass.chars() {
+                            if reply.is_closed() || requested != sh.connection_revision.load(Ordering::SeqCst) {
+                                let _ = reply.send(Err(anyhow::anyhow!("Password entry interrupted; check the password field before retrying")));
+                                continue 'input;
+                            }
+                            let sym = keys::char_keysym(c);
+                            writer.key(sym, true).await?;
+                            sleep(Duration::from_millis(6)).await;
+                            writer.key(sym, false).await?;
+                            sleep(Duration::from_millis(6)).await;
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
                 },
             }
         }
@@ -665,7 +712,7 @@ mod tests {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (status, _) = watch::channel(Status::Connecting);
             let sh = Arc::new(Shared::new(tx, status));
-            let cfg = Config { host: String::new(), port: 0, auth: Auth { user: String::new(), pass: String::new() } };
+            let cfg = Config { host: String::new(), port: 0, auth: Auth { user: String::new(), pass: "A!é".into() } };
             let session = tokio::spawn({
                 let sh = sh.clone();
                 async move { run_stream(&sh, &mut rx, &cfg, client, StreamMode::FullColor).await }
@@ -713,6 +760,22 @@ mod tests {
             expect_request(&mut server, true, 3, 2).await;
             assert!(*sh.frame_ready.borrow());
             assert_eq!(sh.fb.lock().unwrap().region(0, 0, 3, 2), [255, 0, 0, 255].repeat(6));
+
+            let (reply, result) = oneshot::channel();
+            sh.tx.send(Cmd::UsePassword { revision: 0, reply }).unwrap();
+            assert!(result.await.unwrap().is_err());
+
+            let handle = Handle(sh.clone());
+            let password_entry = tokio::spawn(async move { handle.use_password().await });
+            for sym in [0x41u32, 0x21, 0xe9] {
+                for down in [1, 0] {
+                    let mut event = [0; 8];
+                    server.read_exact(&mut event).await.unwrap();
+                    let [a, b, c, d] = sym.to_be_bytes();
+                    assert_eq!(event, [4, down, 0, 0, a, b, c, d]);
+                }
+            }
+            password_entry.await.unwrap().unwrap();
             drop(server);
             assert!(session.await.unwrap().is_err());
         }).await.unwrap();

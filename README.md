@@ -100,9 +100,13 @@ The GUI and MCP server share the same remote desktop session. The endpoint is bo
 | `screenshot` | Capture the latest Mac screen. |
 | `click`, `double_click`, `drag` | Interact with the desktop using screenshot coordinates. |
 | `scroll`, `type_text`, `key` | Send scrolling, text and keyboard input. |
+| `use_password` | Type the connected Mac profile's saved login password into the focused password field. Takes no arguments. |
 | `ssh_exec` | Run terminal commands on the Mac and retrieve their output. |
+| `schedule_add`, `schedule_list`, `schedule_remove` | Run a command on the Mac later: weekly on chosen weekdays, or once on a date. Stored on the Mac as a launchd agent. |
 
 Screenshot width defaults to a maximum of 1280 pixels. Click coordinates refer to the latest screenshot, and the viewer handles Windows DPI scaling.
+
+When a macOS login or administrator dialog asks for your Mac password, the agent can focus the masked password field, call `use_password` with `{}`, then submit the dialog if needed. MacBridge uses the existing profile password from Windows Credential Manager. The MCP request and response contain no password, and the tool does not press Return. Use this tool with trusted MCP clients and masked password fields only: screen sharing cannot verify which app or field receives the keystrokes, and visible text could appear in a later screenshot.
 
 ## Command line
 

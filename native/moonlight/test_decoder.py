@@ -17,9 +17,9 @@ def records(data):
         data = data[5 + length :]
 
 
-def run(helper, codec, decoder, fixture):
+def run(helper, codec, decoder, fixture, size):
     result = subprocess.run(
-        [helper, "decode-test", codec, decoder, fixture],
+        [helper, "decode-test", codec, decoder, fixture, str(size[0]), str(size[1])],
         capture_output=True,
         timeout=20,
     )
@@ -31,14 +31,14 @@ def run(helper, codec, decoder, fixture):
     if decoder == "software":
         assert actual == "software"
     width, height, serial = struct.unpack_from("<III", messages[2][1])
-    assert (width, height, serial) == (128, 72, 1)
+    assert (width, height, serial) == (*size, 1)
     pixels = messages[2][1][12:]
     assert len(pixels) == width * height * 4
     assert all(alpha == 255 for alpha in pixels[3::4])
     assert all(r > 200 and g < 40 and b < 40 for r, g, b in zip(
         pixels[0::4], pixels[1::4], pixels[2::4]
     ))
-    print(f"{codec}, requested {decoder}, actual {actual}, RGBA verified")
+    print(f"{width}x{height} {codec}, requested {decoder}, actual {actual}, RGBA verified")
 
 
 def main():
@@ -48,15 +48,16 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         for codec, encoder in [("h264", "libx264"), ("hevc", "libx265")]:
-            fixture = Path(directory) / codec
-            subprocess.run(
-                [args.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=red:s=128x72:r=60",
-                 "-frames:v", "1", "-c:v", encoder, "-preset", "ultrafast", "-tune",
-                 "zerolatency", "-f", codec, fixture],
-                check=True, capture_output=True, timeout=30,
-            )
-            for decoder in ("software", "hardware"):
-                run(args.helper.resolve(), codec, decoder, fixture)
+            for size in [(128, 72), (1920, 1080), (2560, 1440)]:
+                fixture = Path(directory) / f"{size[0]}.{codec}"
+                subprocess.run(
+                    [args.ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                     f"color=red:s={size[0]}x{size[1]}:r=60", "-frames:v", "1", "-c:v", encoder,
+                     "-preset", "ultrafast", "-tune", "zerolatency", "-f", codec, fixture],
+                    check=True, capture_output=True, timeout=30,
+                )
+                for decoder in ("software", "hardware"):
+                    run(args.helper.resolve(), codec, decoder, fixture, size)
         result = subprocess.run(
             [args.helper.resolve(), "stream", "127.0.0.1", "47989", "1920", "1080",
              "60", "20000", "h264", "hardware", "paired-only"],

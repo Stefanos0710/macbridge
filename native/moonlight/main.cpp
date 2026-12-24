@@ -307,7 +307,7 @@ void stream(Runtime& runtime, const Arguments& args) {
 // A single Annex B access unit exercises the same decoder and frame transport
 // as streaming, without requiring a network host or a pairing identity.
 void decode_test(Runtime& runtime, int argc, char** argv) {
-    if (argc != 5) throw std::runtime_error("Expected decode-test codec decoder file");
+    if (argc != 7) throw std::runtime_error("Expected decode-test codec decoder file width height");
     const std::string_view codec(argv[2]), decoder(argv[3]);
     if ((codec != "hevc" && codec != "h264") || (decoder != "hardware" && decoder != "software"))
         throw std::runtime_error("Invalid decoder test configuration");
@@ -325,7 +325,8 @@ void decode_test(Runtime& runtime, int argc, char** argv) {
     unit.fullLength = entry.length;
     unit.frameType = FRAME_TYPE_IDR;
     unit.bufferList = &entry;
-    Decoder video(codec == "hevc" ? VIDEO_FORMAT_H265 : VIDEO_FORMAT_H264, 128, 72, decoder == "hardware");
+    Decoder video(codec == "hevc" ? VIDEO_FORMAT_H265 : VIDEO_FORMAT_H264,
+                  number(argv[5], 1, 4096), number(argv[6], 1, 2160), decoder == "hardware");
     bool decoded = false;
     const auto result = video.submit(unit, [&](DecodedFrame&& frame) {
         decoded = true;
